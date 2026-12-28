@@ -1,6 +1,6 @@
 # 40C3 Complaint Helpline
 
-Headless VoIP complaint helpline for EventPhone (extension `94163`) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
+Headless VoIP complaint helpline for EventPhone (extension `94163` — **WH1NE** on a phone keypad) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
 
 When someone calls in, it immediately picks a random `.wav` clip from `audio/responses/` (avoiding repeating the previous clip when there are 2+ files), answers the call, plays the clip, and hangs up.
 
