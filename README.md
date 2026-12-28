@@ -6,8 +6,8 @@ Headless EventPhone VoIP complaint helpline (extension `94163` / `WH1NE`) runnin
 
 Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Welcome to the complaint helpline."` (`audio/welcome.wav`), then randomly picks one of two paths (50/50) and hangs up:
 
-- **Instant rejection (`path=reject`):** random clip from `audio/reject/` (`no-operator-available` or `mailbox-full`).
-- **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (`sorry-to-hear-that` or `duly-noted`).
+- **Instant rejection (`path=reject`):** random clip from `audio/reject/` (e.g. `no-operator-available`, `mailbox-full`, `infinite-queue`, ...).
+- **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (e.g. `sorry-to-hear-that`, `duly-noted`, `routed-to-dev-null`, ...).
 
 ## Logs & Stats
 
