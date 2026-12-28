@@ -2,7 +2,7 @@
 
 Headless VoIP complaint helpline for EventPhone (extension `94163` — **WH1NE** on a phone keypad) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
 
-When someone calls in, it immediately picks a random `.wav` clip from `audio/responses/` (avoiding repeating the previous clip when there are 2+ files), answers the call, plays the clip, and hangs up.
+When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`), followed immediately by a random `.wav` clip from `audio/responses/` (avoiding repeating the previous clip when there are 2+ files), and hangs up.
 
 ## Repo Layout
 
@@ -14,11 +14,14 @@ When someone calls in, it immediately picks a random `.wav` clip from `audio/res
 │   └── accounts.example           # EventPhone SIP account template (no secrets)
 ├── scripts/
 │   ├── convert_audio.sh           # Convert mp3/wav/ogg -> 16-bit 8 kHz mono PCM WAV
+│   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
 │   └── generate_placeholders.sh   # Generate 3 placeholder clips via espeak-ng
 ├── systemd/
 │   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
 │   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
-├── audio/responses/               # Response .wav files (tracked in git)
+├── audio/
+│   ├── jingle.wav                 # 5s intro jingle played before every response
+│   └── responses/                 # Response .wav files (tracked in git)
 └── tests/
     └── test_helpline.py
 ```
@@ -95,6 +98,12 @@ Convert any `.mp3`, `.wav`, `.ogg`, or `.m4a` file into baresip-ready 16-bit 8 k
 ```
 
 `helpline.py` rescans `audio/responses/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Response WAVs are tracked in git — push them and run `git pull` in `/opt/40c3-complaint-helpline` on the Pi. Temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
+
+To replace the intro jingle with your own audio:
+
+```bash
+./scripts/convert_audio.sh -o audio/jingle.wav path/to/my-jingle.mp3
+```
 
 ## Updating Code on the Pi
 

@@ -128,6 +128,60 @@ def swap_symlink_atomic(link_path: Path, target: Path) -> None:
         raise
 
 
+def prepare_call_audio(
+    output_path: Path,
+    response_path: Path,
+    jingle_path: Path | None = None,
+) -> tuple[float, bool]:
+    """Prepare the WAV read by baresip's aufile module for a call.
+
+    When jingle_path exists and matches response_path's PCM format, concatenates
+    jingle + response atomically into output_path. Otherwise falls back to a
+    symlink pointing directly at response_path.
+
+    Returns (total_duration_seconds, used_jingle).
+    """
+    if jingle_path is not None and jingle_path.is_file():
+        with wave.open(str(jingle_path), "rb") as jwf, wave.open(
+            str(response_path), "rb"
+        ) as rwf:
+            j_params = (jwf.getnchannels(), jwf.getsampwidth(), jwf.getframerate())
+            r_params = (rwf.getnchannels(), rwf.getsampwidth(), rwf.getframerate())
+            if j_params == r_params and j_params[2] > 0:
+                j_frames = jwf.readframes(jwf.getnframes())
+                r_frames = rwf.readframes(rwf.getnframes())
+                total_frames = jwf.getnframes() + rwf.getnframes()
+                duration = total_frames / float(j_params[2])
+
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = output_path.parent / f".{output_path.name}.{os.getpid()}.tmp"
+                try:
+                    if tmp_path.exists() or tmp_path.is_symlink():
+                        tmp_path.unlink()
+                    with wave.open(str(tmp_path), "wb") as owf:
+                        owf.setnchannels(j_params[0])
+                        owf.setsampwidth(j_params[1])
+                        owf.setframerate(j_params[2])
+                        owf.writeframes(j_frames)
+                        owf.writeframes(r_frames)
+                    os.replace(str(tmp_path), str(output_path))
+                except Exception:
+                    if tmp_path.exists() or tmp_path.is_symlink():
+                        tmp_path.unlink()
+                    raise
+                return duration, True
+            LOG.warning(
+                "Jingle WAV format %s does not match response %s format %s; playing response only",
+                j_params,
+                response_path.name,
+                r_params,
+            )
+
+    duration = wav_duration_seconds(response_path)
+    swap_symlink_atomic(output_path, response_path)
+    return duration, False
+
+
 def _is_event_message(msg: dict) -> bool:
     ev = msg.get("event")
     return ev is True or str(ev).lower() == "true"
@@ -143,9 +197,11 @@ class HelplineController:
         send_command: Callable[[str, str, str], None],
         hangup_grace_s: float = DEFAULT_HANGUP_GRACE_S,
         rng: random.Random | None = None,
+        jingle_path: Path | None = None,
     ) -> None:
         self.audio_dir = audio_dir
         self.symlink_path = symlink_path
+        self.jingle_path = jingle_path
         self.send_command = send_command
         self.hangup_grace_s = hangup_grace_s
         self.rng = rng or random.Random()
@@ -170,16 +226,21 @@ class HelplineController:
             self._hangup_timer = None
 
     def prime_symlink(self) -> None:
-        """Ensure the aufile symlink points at a valid WAV on startup."""
+        """Ensure the aufile path points at a valid WAV on startup."""
         files = list_wav_files(self.audio_dir)
         if not files:
             LOG.warning("No WAV files found in %s yet", self.audio_dir)
             return
-        swap_symlink_atomic(self.symlink_path, files[0])
+        duration, used_jingle = prepare_call_audio(
+            self.symlink_path, files[0], self.jingle_path
+        )
+        prefix = f"jingle ({self.jingle_path.name}) + " if used_jingle and self.jingle_path else ""
         LOG.info(
-            "Primed %s -> %s (%d response clip(s) available)",
+            "Primed %s with %s%s (%.2fs, %d response clip(s) available)",
             self.symlink_path,
+            prefix,
             files[0].name,
+            duration,
             len(files),
         )
 
@@ -223,8 +284,9 @@ class HelplineController:
 
             clip = choose_response(files, self._last_played, rng=self.rng)
             try:
-                duration = wav_duration_seconds(clip)
-                swap_symlink_atomic(self.symlink_path, clip)
+                duration, used_jingle = prepare_call_audio(
+                    self.symlink_path, clip, self.jingle_path
+                )
             except Exception as exc:
                 LOG.exception("Failed preparing clip %s: %s", clip, exc)
                 self.send_command("hangup", call_id, self._next_token("err"))
@@ -240,7 +302,8 @@ class HelplineController:
             self._cancel_timer_locked()
 
             wait_s = max(0.5, duration + self.hangup_grace_s)
-            LOG.info("Call #%d received -> playing %s (%.2fs)", seq, clip.name, duration)
+            label = f"jingle + {clip.name}" if used_jingle else clip.name
+            LOG.info("Call #%d received -> playing %s (%.2fs)", seq, label, duration)
             self.send_command("accept", "", self._next_token("accept"))
 
             timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
@@ -296,6 +359,7 @@ def run_client(
     audio_dir: Path,
     symlink_path: Path,
     hangup_grace_s: float,
+    jingle_path: Path | None = None,
 ) -> int:
     stop_event = threading.Event()
 
@@ -325,6 +389,7 @@ def run_client(
             symlink_path=symlink_path,
             send_command=send_command,
             hangup_grace_s=hangup_grace_s,
+            jingle_path=jingle_path,
         )
         controller.prime_symlink()
 
@@ -384,6 +449,12 @@ def parse_args() -> argparse.Namespace:
         help="Directory containing response .wav files",
     )
     parser.add_argument(
+        "--jingle",
+        type=Path,
+        default=None,
+        help="Optional intro jingle .wav played before each random response",
+    )
+    parser.add_argument(
         "--symlink",
         type=Path,
         default=DEFAULT_SYMLINK,
@@ -436,6 +507,7 @@ def main() -> int:
         audio_dir=args.audio_dir,
         symlink_path=args.symlink,
         hangup_grace_s=args.hangup_grace,
+        jingle_path=args.jingle,
     )
 
 

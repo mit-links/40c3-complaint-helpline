@@ -12,6 +12,7 @@ from helpline import (
     choose_response,
     configure_logging,
     encode_netstring,
+    prepare_call_audio,
     swap_symlink_atomic,
     wav_duration_seconds,
 )
@@ -230,6 +231,74 @@ class HelplineTests(unittest.TestCase):
             self.assertNotIn("99999", content)
             self.assertNotIn("peeruri", content)
             self.assertNotIn("secret-call-id", content)
+
+    def test_prepare_call_audio_with_jingle_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jingle = root / "jingle.wav"
+            response = root / "response.wav"
+            output = root / "current.wav"
+            make_wav(jingle, seconds=0.4)
+            make_wav(response, seconds=0.6)
+
+            # Seed an existing symlink at output to ensure atomic replacement works
+            swap_symlink_atomic(output, response)
+            self.assertTrue(output.is_symlink())
+
+            duration, used_jingle = prepare_call_audio(output, response, jingle)
+            self.assertTrue(used_jingle)
+            self.assertFalse(output.is_symlink())
+            self.assertAlmostEqual(duration, 1.0, places=2)
+            self.assertAlmostEqual(wav_duration_seconds(output), 1.0, places=2)
+
+            # Missing jingle falls back cleanly to response symlink
+            duration2, used_jingle2 = prepare_call_audio(
+                output, response, root / "missing.wav"
+            )
+            self.assertFalse(used_jingle2)
+            self.assertTrue(output.is_symlink())
+            self.assertAlmostEqual(duration2, 0.6, places=2)
+
+    def test_controller_jingle_logging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_dir = root / "responses"
+            audio_dir.mkdir()
+            jingle = root / "jingle.wav"
+            make_wav(jingle, seconds=0.3)
+            make_wav(audio_dir / "01.wav", seconds=0.2)
+            log_file = root / "helpline.log"
+            configure_logging(log_file=log_file)
+            try:
+                ctrl = HelplineController(
+                    audio_dir=audio_dir,
+                    symlink_path=root / "current.wav",
+                    send_command=lambda cmd, params, token: None,
+                    hangup_grace_s=0.5,
+                    rng=random.Random(1),
+                    jingle_path=jingle,
+                )
+                ctrl.prime_symlink()
+                ctrl.handle_message(
+                    {
+                        "event": "true",
+                        "type": "CALL_INCOMING",
+                        "id": "call-jingle",
+                        "peeruri": "sip:88888@voip6.eventphone.de",
+                    }
+                )
+                ctrl.shutdown()
+                for handler in logging.getLogger().handlers:
+                    handler.flush()
+            finally:
+                for handler in list(logging.getLogger().handlers):
+                    logging.getLogger().removeHandler(handler)
+                    if isinstance(handler, logging.FileHandler):
+                        handler.close()
+
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("playing jingle + 01.wav (0.50s)", content)
+            self.assertNotIn("88888", content)
 
 
 if __name__ == "__main__":
