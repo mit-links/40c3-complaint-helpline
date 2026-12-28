@@ -82,12 +82,35 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
 
 ## Verify Registration & Logs
 
+Check that both services are running:
+
 ```bash
 sudo systemctl status baresip-helpline.service complaint-helpline.service
-tail -F /var/log/complaint-helpline/helpline.log
 ```
 
-`complaint-helpline.service` appends privacy-safe status and call logs (sequential call number, timestamp, chosen path, clip played, duration, registration status) to `/var/log/complaint-helpline/helpline.log` using log rotation (5 MB × 3 backups). No caller numbers, SIP URIs, or SIP Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`) so caller URIs are not written to `journald` either.
+**Persistent call & status logs** are appended to `/var/log/complaint-helpline/helpline.log` with log rotation (5 MB × 3 backups: `helpline.log.1`..`helpline.log.3`). The file is readable without `sudo`.
+
+Common commands on the Pi:
+
+```bash
+# Follow live logs (across rotations):
+tail -F /var/log/complaint-helpline/helpline.log
+
+# Show all logged calls (including rotated backups):
+grep "received ->" /var/log/complaint-helpline/helpline.log*
+
+# Service stderr / volatile RAM journal (cleared on reboot):
+journalctl -u complaint-helpline -n 50 --no-pager
+journalctl -u baresip-helpline -n 50 --no-pager
+```
+
+Copy logs to another machine via `scp`:
+
+```bash
+scp -6 '<user>@[<pi-ipv6>]:/var/log/complaint-helpline/helpline.log*' .
+```
+
+Privacy note: `complaint-helpline.service` only logs sequential call numbers, timestamps, chosen paths, clip names, durations, and registration status. No caller numbers, SIP URIs, or SIP Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`) so caller URIs are not written to `journald` either.
 
 Look for `Registration event: REGISTER_OK (200 OK)` in the log, then test by calling `94163` from another EventPhone client or DECT phone.
 
