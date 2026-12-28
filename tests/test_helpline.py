@@ -9,6 +9,7 @@ from helpline import (
     MAX_NETSTRING_BYTES,
     HelplineController,
     NetstringStreamDecoder,
+    build_audio_sequence,
     choose_response,
     configure_logging,
     encode_netstring,
@@ -299,6 +300,90 @@ class HelplineTests(unittest.TestCase):
             content = log_file.read_text(encoding="utf-8")
             self.assertIn("playing jingle + 01.wav (0.50s)", content)
             self.assertNotIn("88888", content)
+
+    def test_build_audio_sequence_with_silence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "a.wav"
+            b = root / "b.wav"
+            out = root / "out.wav"
+            make_wav(a, seconds=0.25)
+            make_wav(b, seconds=0.35)
+
+            dur = build_audio_sequence(out, [a, 0.5, b])
+            self.assertAlmostEqual(dur, 1.1, places=2)
+            self.assertAlmostEqual(wav_duration_seconds(out), 1.1, places=2)
+
+    def test_two_path_controller_reject_and_voicemail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "audio"
+            (audio / "reject").mkdir(parents=True)
+            (audio / "ack").mkdir(parents=True)
+
+            make_wav(audio / "jingle.wav", seconds=0.2)
+            make_wav(audio / "welcome.wav", seconds=0.3)
+            make_wav(audio / "prompt-beep.wav", seconds=0.25)
+            make_wav(audio / "beep.wav", seconds=0.15)
+            make_wav(audio / "reject" / "r1.wav", seconds=0.4)
+            make_wav(audio / "reject" / "r2.wav", seconds=0.4)
+            make_wav(audio / "ack" / "a1.wav", seconds=0.5)
+            make_wav(audio / "ack" / "a2.wav", seconds=0.5)
+
+            out = root / "current.wav"
+            log_file = root / "helpline.log"
+            sent: list[tuple[str, str]] = []
+            configure_logging(log_file=log_file)
+            try:
+                ctrl = HelplineController(
+                    audio_dir=audio,
+                    symlink_path=out,
+                    send_command=lambda cmd, params, token: sent.append((cmd, params)),
+                    hangup_grace_s=0.5,
+                    rng=random.Random(3),
+                    pause_seconds=5.0,
+                )
+                ctrl.prime_symlink()
+
+                seen_paths: set[str] = set()
+                for i in range(12):
+                    cid = f"secret-{i}"
+                    ctrl.handle_message(
+                        {
+                            "event": "true",
+                            "type": "CALL_INCOMING",
+                            "id": cid,
+                            "peeruri": f"sip:7777{i}@voip6.eventphone.de",
+                        }
+                    )
+                    dur = wav_duration_seconds(out)
+                    if dur > 2.0:
+                        # jingle(0.2)+welcome(0.3)+prompt(0.25)+beep(0.15)+pause(5.0)+ack(0.5) = 6.40s
+                        self.assertAlmostEqual(dur, 6.40, places=2)
+                        seen_paths.add("voicemail")
+                    else:
+                        # jingle(0.2)+welcome(0.3)+reject(0.4) = 0.90s
+                        self.assertAlmostEqual(dur, 0.90, places=2)
+                        seen_paths.add("reject")
+                    ctrl.handle_message(
+                        {"event": "true", "type": "CALL_CLOSED", "id": cid}
+                    )
+                ctrl.shutdown()
+                for handler in logging.getLogger().handlers:
+                    handler.flush()
+            finally:
+                for handler in list(logging.getLogger().handlers):
+                    logging.getLogger().removeHandler(handler)
+                    if isinstance(handler, logging.FileHandler):
+                        handler.close()
+
+            self.assertEqual(seen_paths, {"reject", "voicemail"})
+            self.assertEqual(len(sent), 12)
+            content = log_file.read_text(encoding="utf-8")
+            self.assertIn("path=reject", content)
+            self.assertIn("path=voicemail", content)
+            self.assertNotIn("7777", content)
+            self.assertNotIn("secret-", content)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,10 @@
 
 Headless VoIP complaint helpline for EventPhone (extension `94163` — **WH1NE** on a phone keypad) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
 
-When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`), followed immediately by a random `.wav` clip from `audio/responses/` (avoiding repeating the previous clip when there are 2+ files), and hangs up.
+When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and `"Welcome to the complaint helpline."` (`audio/welcome.wav`), then randomly picks one of two paths (50/50) and hangs up afterwards:
+
+1. **Instant rejection (`path=reject`):** plays a random clip from `audio/reject/` (`no-operator-available` or `mailbox-full`).
+2. **Fake voicemail (`path=voicemail`):** plays `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), a 1000 Hz beep (`audio/beep.wav`), **5 seconds of silence** (nothing is recorded!), then a random clip from `audio/ack/` (`sorry-to-hear-that` or `duly-noted`).
 
 ## Repo Layout
 
@@ -14,14 +17,19 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`), fo
 │   └── accounts.example           # EventPhone SIP account template (no secrets)
 ├── scripts/
 │   ├── convert_audio.sh           # Convert mp3/wav/ogg -> 16-bit 8 kHz mono PCM WAV
+│   ├── generate_beep.py           # Synthesize the 1000 Hz voicemail beep (audio/beep.wav)
 │   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
 │   └── generate_placeholders.sh   # Generate 3 placeholder clips via espeak-ng
 ├── systemd/
 │   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
 │   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
 ├── audio/
-│   ├── jingle.wav                 # 5s intro jingle played before every response
-│   └── responses/                 # Response .wav files (tracked in git)
+│   ├── jingle.wav                 # 5s intro jingle
+│   ├── welcome.wav                # "Welcome to the complaint helpline."
+│   ├── prompt-beep.wav            # "Please state your complaint after the beep."
+│   ├── beep.wav                   # Classic 1000 Hz voicemail beep
+│   ├── reject/                    # Path 1 clips (randomly picked)
+│   └── ack/                       # Path 2 clips after beep + 5s pause (randomly picked)
 └── tests/
     └── test_helpline.py
 ```
@@ -97,12 +105,14 @@ Convert any `.mp3`, `.wav`, `.ogg`, or `.m4a` file into baresip-ready 16-bit 8 k
 ./scripts/convert_audio.sh path/to/recording1.mp3 path/to/recording2.wav
 ```
 
-`helpline.py` rescans `audio/responses/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Response WAVs are tracked in git — push them and run `git pull` in `/opt/40c3-complaint-helpline` on the Pi. Temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
+`helpline.py` rescans `audio/reject/` and `audio/ack/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Response WAVs are tracked in git — push them and run `git pull` in `/opt/40c3-complaint-helpline` on the Pi. Temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
 
-To replace the intro jingle with your own audio:
+To replace any prompt or clip with your own audio:
 
 ```bash
 ./scripts/convert_audio.sh -o audio/jingle.wav path/to/my-jingle.mp3
+./scripts/convert_audio.sh -o audio/reject/03-custom.wav path/to/custom.mp3
+./scripts/convert_audio.sh -o audio/ack/03-custom.wav path/to/custom.mp3
 ```
 
 ## Updating Code on the Pi
