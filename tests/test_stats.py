@@ -1,0 +1,143 @@
+import contextlib
+from datetime import datetime
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import stats  # noqa: E402
+
+
+SAMPLE_LOG = """\
+2026-12-28 19:02:20,946 INFO complaint-helpline: Call #1 received -> playing 03-angel-shift.wav (7.60s)
+2026-12-28 19:02:20,987 INFO complaint-helpline: Call #1 established
+2026-12-28 19:02:28,550 INFO complaint-helpline: Call #1 ended (clip=03-angel-shift.wav elapsed=7.60s)
+2026-12-28 19:40:06,580 INFO complaint-helpline: Received signal 15, shutting down
+2026-12-28 19:40:11,841 INFO complaint-helpline: Connected to baresip ctrl_tcp
+2026-12-28 19:40:24,014 INFO complaint-helpline: Call #1 received -> playing path=voicemail clip=01-sorry-to-hear-that.wav (23.39s)
+2026-12-28 19:40:25,000 INFO complaint-helpline: Ignoring concurrent incoming call (busy)
+2026-12-28 19:40:45,867 INFO complaint-helpline: Call #1 ended (clip=01-sorry-to-hear-that.wav elapsed=21.85s)
+2026-12-28 19:40:48,113 INFO complaint-helpline: Call #2 received -> playing path=voicemail clip=02-duly-noted.wav (22.34s)
+2026-12-28 19:41:10,441 INFO complaint-helpline: Call #2 clip finished; hanging up
+2026-12-28 19:41:10,445 INFO complaint-helpline: Call #2 ended (clip=02-duly-noted.wav elapsed=22.33s)
+2026-12-29 01:10:00,000 INFO complaint-helpline: Call #3 received -> playing path=reject clip=01-no-operator-available.wav (12.00s)
+2026-12-29 01:10:05,000 INFO complaint-helpline: Call #3 ended (clip=01-no-operator-available.wav elapsed=5.00s)
+"""
+
+
+class StatsTests(unittest.TestCase):
+    def test_parse_two_path_legacy_busy_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(SAMPLE_LOG, encoding="utf-8")
+
+            result = stats.parse_logs([log])
+
+            self.assertEqual(result["total_calls"], 4)
+            self.assertEqual(result["busy_calls"], 1)
+            self.assertEqual(result["completed_calls"], 2)
+            self.assertEqual(result["early_hangups"], 2)
+            self.assertAlmostEqual(
+                result["avg_listen_seconds"],
+                round((7.60 + 21.85 + 22.33 + 5.00) / 4, 2),
+                places=2,
+            )
+            self.assertEqual(result["first_call"], "2026-12-28 19:02:20")
+            self.assertEqual(result["last_call"], "2026-12-29 01:10:00")
+            self.assertEqual(
+                result["by_path"],
+                {"voicemail": 2, "legacy": 1, "reject": 1},
+            )
+            self.assertEqual(
+                result["by_clip"],
+                {
+                    "01-no-operator-available.wav": 1,
+                    "01-sorry-to-hear-that.wav": 1,
+                    "02-duly-noted.wav": 1,
+                    "03-angel-shift.wav": 1,
+                },
+            )
+            self.assertEqual(
+                result["by_day"],
+                {"2026-12-28": 3, "2026-12-29": 1},
+            )
+            self.assertEqual(
+                result["by_hour"],
+                {"2026-12-28 19:00": 3, "2026-12-29 01:00": 1},
+            )
+
+    def test_rotated_log_discovery_and_chronological_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            active = root / "helpline.log"
+            rot1 = root / "helpline.log.1"
+            rot2 = root / "helpline.log.2"
+            rot2.write_text("", encoding="utf-8")
+            rot1.write_text("", encoding="utf-8")
+            active.write_text("", encoding="utf-8")
+
+            ordered = stats.discover_log_files([active, rot1, rot2])
+            self.assertEqual(ordered, [rot2, rot1, active])
+
+            orig_default = stats.DEFAULT_LOG_PATH
+            try:
+                stats.DEFAULT_LOG_PATH = active
+                discovered = stats.discover_log_files()
+                self.assertEqual(discovered, [rot2, rot1, active])
+            finally:
+                stats.DEFAULT_LOG_PATH = orig_default
+
+    def test_since_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(SAMPLE_LOG, encoding="utf-8")
+
+            result = stats.parse_logs([log], since=datetime(2026, 12, 28, 19, 40, 30))
+            self.assertEqual(result["total_calls"], 2)
+            self.assertEqual(result["busy_calls"], 0)
+            self.assertEqual(result["by_path"], {"reject": 1, "voicemail": 1})
+            self.assertEqual(result["completed_calls"], 1)
+            self.assertEqual(result["early_hangups"], 1)
+
+    def test_cli_text_json_and_empty_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(SAMPLE_LOG, encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = stats.main([str(log)])
+            self.assertEqual(rc, 0)
+            text = buf.getvalue()
+            self.assertIn("Total calls:     4 (busy ignored: 1)", text)
+            self.assertIn("voicemail", text)
+            self.assertIn("reject", text)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = stats.main([str(log), "--json"])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["total_calls"], 4)
+            self.assertEqual(data["completed_calls"], 2)
+
+            empty_log = Path(tmp) / "empty.log"
+            empty_log.write_text(
+                "2026-12-28 20:00:00,000 INFO complaint-helpline: Registration event: REGISTER_OK (200 OK)\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = stats.main([str(empty_log)])
+            self.assertEqual(rc, 0)
+            self.assertIn("No calls found in the inspected log(s).", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

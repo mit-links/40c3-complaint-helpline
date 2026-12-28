@@ -18,7 +18,8 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
 ├── scripts/
 │   ├── convert_audio.sh           # Convert audio -> 16-bit 8 kHz mono PCM WAV
 │   ├── generate_beep.py           # Synthesize the 1000 Hz voicemail beep (audio/beep.wav)
-│   └── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
+│   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
+│   └── stats.py                   # On-demand call statistics from helpline.log*
 ├── systemd/
 │   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
 │   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
@@ -30,7 +31,8 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
 │   ├── reject/                    # Path 1 clips (randomly picked)
 │   └── ack/                       # Path 2 clips after beep + 5s pause (randomly picked)
 └── tests/
-    └── test_helpline.py
+    ├── test_helpline.py
+    └── test_stats.py
 ```
 
 ## One-time Setup on the Raspberry Pi
@@ -98,6 +100,11 @@ tail -F /var/log/complaint-helpline/helpline.log
 
 # Show all logged calls (including rotated backups):
 grep "received ->" /var/log/complaint-helpline/helpline.log*
+
+# On-demand call statistics (no extra service or overhead):
+python3 scripts/stats.py
+python3 scripts/stats.py --since "2026-12-28 19:40"
+python3 scripts/stats.py --json
 
 # Service stderr / volatile RAM journal (cleared on reboot):
 journalctl -u complaint-helpline -n 50 --no-pager
