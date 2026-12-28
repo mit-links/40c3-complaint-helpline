@@ -4,5 +4,3 @@ __pycache__/
 .env
 accounts
 audio/raw/
-audio/responses/*.wav
-!audio/responses/.gitkeep

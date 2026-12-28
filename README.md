@@ -18,7 +18,7 @@ When someone calls in, it immediately picks a random `.wav` clip from `audio/res
 ├── systemd/
 │   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
 │   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
-├── audio/responses/               # Put response .wav files here (gitignored by default)
+├── audio/responses/               # Response .wav files (tracked in git)
 └── tests/
     └── test_helpline.py
 ```
@@ -94,7 +94,7 @@ Convert any `.mp3`, `.wav`, `.ogg`, or `.m4a` file into baresip-ready 16-bit 8 k
 ./scripts/convert_audio.sh path/to/recording1.mp3 path/to/recording2.wav
 ```
 
-`helpline.py` rescans `audio/responses/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Note: temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
+`helpline.py` rescans `audio/responses/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Response WAVs are tracked in git — push them and run `git pull` in `/opt/40c3-complaint-helpline` on the Pi. Temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
 
 ## Updating Code on the Pi
 
