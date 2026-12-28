@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Headless complaint helpline controller for baresip's ctrl_tcp interface.
 
-Listens for incoming SIP calls over baresip's netstring-framed JSON TCP socket,
-picks a random WAV response from --audio-dir (avoiding immediate repeats when
-multiple files exist), points a symlink read by baresip's aufile module at the
-chosen clip, accepts the call, and hangs up once the clip finishes playing.
+Listens for incoming SIP calls over baresip's netstring-framed JSON TCP socket.
+In two-path mode (audio/reject/ + audio/ack/), builds a single PCM WAV combining
+jingle + welcome + either a random reject clip or prompt-beep + beep + pause +
+a random ack clip. Also supports flat single-directory mode as a fallback.
 """
 
 from __future__ import annotations
@@ -402,14 +402,14 @@ class HelplineController:
                     duration = build_audio_sequence(self.symlink_path, segments)
                 except Exception as exc:
                     LOG.exception("Failed preparing two-path call audio: %s", exc)
-                    self.send_command("hangup", call_id, self._next_token("err"))
+                    self.send_command("hangup", "", self._next_token("err"))
                     return
                 log_label = f"path={chosen_path} clip={clip.name}"
             else:
                 files = list_wav_files(self.audio_dir)
                 if not files:
                     LOG.error("No WAV files in %s; rejecting call", self.audio_dir)
-                    self.send_command("hangup", call_id, self._next_token("empty"))
+                    self.send_command("hangup", "", self._next_token("empty"))
                     return
 
                 clip = choose_response(files, self._last_played, rng=self.rng)
@@ -419,7 +419,7 @@ class HelplineController:
                     )
                 except Exception as exc:
                     LOG.exception("Failed preparing clip %s: %s", clip, exc)
-                    self.send_command("hangup", call_id, self._next_token("err"))
+                    self.send_command("hangup", "", self._next_token("err"))
                     return
 
                 self._last_played = clip
@@ -448,11 +448,15 @@ class HelplineController:
                 return
             self._hangup_timer = None
             LOG.info("Call #%d clip finished; hanging up", seq)
-            self.send_command("hangup", "", self._next_token("hangup"))
-            self._active_call_id = None
-            self._active_call_seq = None
-            self._active_clip = None
-            self._active_started_at = None
+            try:
+                self.send_command("hangup", "", self._next_token("hangup"))
+            except OSError as exc:
+                LOG.warning("Call #%d hangup send failed: %s", seq, exc)
+            finally:
+                self._active_call_id = None
+                self._active_call_seq = None
+                self._active_clip = None
+                self._active_started_at = None
 
     def _on_call_closed(self, msg: dict) -> None:
         call_id = str(msg.get("id", ""))
@@ -549,7 +553,7 @@ def run_client(
                         LOG.warning("Ignoring malformed JSON frame: %s", exc)
                         continue
                     controller.handle_message(msg)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not stop_event.is_set():
                 LOG.warning("ctrl_tcp connection error: %s (retrying in %.1fs)", exc, backoff)
         finally:
@@ -578,8 +582,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--audio-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "audio" / "responses",
-        help="Directory containing response .wav files",
+        default=Path(__file__).resolve().parent / "audio",
+        help="Audio directory (two-path mode if reject/ and ack/ exist, else flat .wav dir)",
     )
     parser.add_argument(
         "--jingle",

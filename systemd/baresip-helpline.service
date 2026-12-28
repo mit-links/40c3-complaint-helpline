@@ -9,6 +9,7 @@ User=helpline
 Group=helpline
 StateDirectory=complaint-helpline
 StateDirectoryMode=0700
+UMask=0077
 ExecStart=/usr/bin/baresip -6 -f /etc/complaint-helpline
 StandardInput=null
 StandardOutput=null

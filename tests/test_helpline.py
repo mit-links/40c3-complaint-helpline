@@ -98,6 +98,32 @@ class HelplineTests(unittest.TestCase):
             self.assertIsNone(ctrl._active_call_seq)
             ctrl.shutdown()
 
+    def test_hangup_timer_handles_oserror_and_clears_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio_dir = root / "responses"
+            audio_dir.mkdir()
+            make_wav(audio_dir / "01.wav", seconds=0.2)
+
+            def flaky_send(cmd: str, params: str, token: str) -> None:
+                if cmd == "hangup":
+                    raise OSError("broken pipe")
+
+            ctrl = HelplineController(
+                audio_dir=audio_dir,
+                symlink_path=root / "current.wav",
+                send_command=flaky_send,
+                hangup_grace_s=0.5,
+                rng=random.Random(1),
+            )
+            ctrl.handle_message(
+                {"event": "true", "type": "CALL_INCOMING", "id": "call-1"}
+            )
+            ctrl._on_hangup_timer("call-1", 1)
+            self.assertIsNone(ctrl._active_call_id)
+            self.assertIsNone(ctrl._active_call_seq)
+            ctrl.shutdown()
+
     def test_choose_response_avoids_immediate_repeat(self) -> None:
         files = [Path("a.wav"), Path("b.wav")]
         rng = random.Random(42)
