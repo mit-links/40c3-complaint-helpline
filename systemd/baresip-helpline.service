@@ -1,0 +1,35 @@
+[Unit]
+Description=Baresip SIP User Agent for 40C3 Complaint Helpline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=helpline
+Group=helpline
+StateDirectory=complaint-helpline
+StateDirectoryMode=0700
+ExecStart=/usr/bin/baresip -6 -f /etc/complaint-helpline
+StandardInput=null
+StandardOutput=null
+StandardError=journal
+Restart=always
+RestartSec=5
+
+# Sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/complaint-helpline /opt/40c3-complaint-helpline
+
+[Install]
+WantedBy=multi-user.target

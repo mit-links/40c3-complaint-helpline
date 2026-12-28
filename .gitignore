@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.tmp
+.env
+accounts
+audio/raw/
+audio/responses/*.wav
+!audio/responses/.gitkeep

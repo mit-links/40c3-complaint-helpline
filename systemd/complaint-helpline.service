@@ -1,0 +1,35 @@
+[Unit]
+Description=40C3 EventPhone Complaint Helpline Controller
+After=baresip-helpline.service
+Wants=baresip-helpline.service
+
+[Service]
+Type=simple
+User=helpline
+Group=helpline
+WorkingDirectory=/opt/40c3-complaint-helpline
+StateDirectory=complaint-helpline
+StateDirectoryMode=0700
+LogsDirectory=complaint-helpline
+LogsDirectoryMode=0755
+ExecStart=/usr/bin/python3 /opt/40c3-complaint-helpline/helpline.py --audio-dir /opt/40c3-complaint-helpline/audio/responses --symlink /var/lib/complaint-helpline/current.wav --log-file /var/log/complaint-helpline/helpline.log
+Restart=always
+RestartSec=3
+
+# Sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/opt/40c3-complaint-helpline
+
+[Install]
+WantedBy=multi-user.target

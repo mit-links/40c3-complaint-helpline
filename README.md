@@ -1,0 +1,111 @@
+# 40C3 Complaint Helpline
+
+Headless VoIP complaint helpline for EventPhone (extension `94163`) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
+
+When someone calls in, it immediately picks a random `.wav` clip from `audio/responses/` (avoiding repeating the previous clip when there are 2+ files), answers the call, plays the clip, and hangs up.
+
+## Repo Layout
+
+```text
+.
+├── helpline.py                    # ctrl_tcp controller (auto-answer, random WAV, hangup)
+├── config/
+│   ├── baresip.config             # Headless baresip config (aufile, aubridge, ctrl_tcp, RTP 50000-50050)
+│   └── accounts.example           # EventPhone SIP account template (no secrets)
+├── scripts/
+│   ├── convert_audio.sh           # Convert mp3/wav/ogg -> 16-bit 8 kHz mono PCM WAV
+│   └── generate_placeholders.sh   # Generate 3 placeholder clips via espeak-ng
+├── systemd/
+│   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
+│   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
+├── audio/responses/               # Put response .wav files here (gitignored by default)
+└── tests/
+    └── test_helpline.py
+```
+
+## One-time Setup on the Raspberry Pi
+
+1. **Install packages:**
+   ```bash
+   sudo apt update && sudo apt install -y git baresip ffmpeg espeak-ng
+   ```
+
+2. **Create dedicated unprivileged system user:**
+   ```bash
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin helpline
+   ```
+
+3. **Clone the repo into `/opt/40c3-complaint-helpline`:**
+   ```bash
+   sudo git clone https://github.com/mit-links/40c3-complaint-helpline.git /opt/40c3-complaint-helpline
+   sudo chown -R "$USER:helpline" /opt/40c3-complaint-helpline
+   chmod 750 /opt/40c3-complaint-helpline
+   cd /opt/40c3-complaint-helpline
+   ```
+
+4. **Generate placeholder audio (for initial testing):**
+   ```bash
+   ./scripts/generate_placeholders.sh
+   ```
+
+5. **Configure EventPhone credentials (kept outside git):**
+   ```bash
+   sudo mkdir -p /etc/complaint-helpline
+   sudo ln -sf /opt/40c3-complaint-helpline/config/baresip.config /etc/complaint-helpline/config
+   sudo cp config/accounts.example /etc/complaint-helpline/accounts
+   sudo nano -w /etc/complaint-helpline/accounts   # replace CHANGE_ME_GURU3_PASSWORD on one single line
+   # Generate uuid once so /etc/complaint-helpline can remain read-only to baresip:
+   cat /proc/sys/kernel/random/uuid | sudo tee /etc/complaint-helpline/uuid >/dev/null
+   sudo chown -R helpline:helpline /etc/complaint-helpline
+   sudo chmod 700 /etc/complaint-helpline
+   sudo chmod 600 /etc/complaint-helpline/accounts
+   ```
+   Get your 40C3 SIP password from **GURU3 → My Extensions → key icon next to `94163`**.
+
+6. **Allow EventPhone IPv6 SIP & RTP in `ufw`:**
+   ```bash
+   sudo ufw allow from 2001:67c:20a1:2243:c70:6fff:fe63:1012 to any port 5060 proto udp comment 'EventPhone SIP v6'
+   sudo ufw allow from 2001:67c:20a1:2243:c70:6fff:fe63:1012 to any port 50000:50050 proto udp comment 'EventPhone RTP v6'
+   ```
+
+7. **Install and start systemd services:**
+   ```bash
+   sudo cp systemd/baresip-helpline.service systemd/complaint-helpline.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now baresip-helpline.service complaint-helpline.service
+   ```
+
+## Verify Registration & Logs
+
+```bash
+sudo systemctl status baresip-helpline.service complaint-helpline.service
+tail -F /var/log/complaint-helpline/helpline.log
+```
+
+`complaint-helpline.service` appends privacy-safe status and call logs (sequential call number, timestamp, clip played, duration, registration status) to `/var/log/complaint-helpline/helpline.log` using log rotation (5 MB × 3 backups). No caller numbers, SIP URIs, or SIP Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`) so caller URIs are not written to `journald` either.
+
+Look for `Registration event: REGISTER_OK (200 OK)` in the log, then test by calling `94163` from another EventPhone client or DECT phone.
+
+## Adding / Updating Response Audio
+
+Convert any `.mp3`, `.wav`, `.ogg`, or `.m4a` file into baresip-ready 16-bit 8 kHz mono PCM WAV (with 0.3 s leading and 0.5 s trailing silence):
+
+```bash
+./scripts/convert_audio.sh path/to/recording1.mp3 path/to/recording2.wav
+```
+
+`helpline.py` rescans `audio/responses/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Note: temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
+
+## Updating Code on the Pi
+
+```bash
+cd /opt/40c3-complaint-helpline && git pull
+# Only needed if helpline.py or config/baresip.config changed:
+sudo systemctl restart baresip-helpline.service complaint-helpline.service
+```
+
+## Running Unit Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
