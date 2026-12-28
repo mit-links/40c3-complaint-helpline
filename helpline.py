@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Headless complaint helpline controller for baresip's ctrl_tcp interface.
+"""Headless two-path complaint helpline controller for baresip's ctrl_tcp interface.
 
-Listens for incoming SIP calls over baresip's netstring-framed JSON TCP socket.
-In two-path mode (audio/reject/ + audio/ack/), builds a single PCM WAV combining
-jingle + welcome + either a random reject clip or prompt-beep + beep + pause +
-a random ack clip. Also supports flat single-directory mode as a fallback.
+Listens for incoming SIP calls over baresip's netstring-framed JSON TCP socket,
+concatenates audio/jingle.wav + audio/welcome.wav with either:
+  - reject path:    random clip from audio/reject/
+  - voicemail path: audio/prompt-beep.wav + audio/beep.wav + pause + random clip from audio/ack/
+writes the combined PCM WAV atomically for baresip's aufile module, accepts the
+call, and hangs up once playback finishes.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ LOG = logging.getLogger("complaint-helpline")
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4444
-DEFAULT_SYMLINK = Path("/var/lib/complaint-helpline/current.wav")
+DEFAULT_OUTPUT_WAV = Path("/var/lib/complaint-helpline/current.wav")
 DEFAULT_HANGUP_GRACE_S = 0.8
 DEFAULT_PAUSE_SECONDS = 5.0
 MAX_NETSTRING_BYTES = 1_048_576
@@ -79,7 +81,7 @@ class NetstringStreamDecoder:
 
 
 def list_wav_files(audio_dir: Path) -> list[Path]:
-    """Return sorted list of non-empty .wav files in audio_dir."""
+    """Return sorted list of .wav files in audio_dir."""
     if not audio_dir.is_dir():
         return []
     return sorted(
@@ -102,31 +104,6 @@ def choose_response(
         if filtered:
             candidates = filtered
     return chooser.choice(candidates)
-
-
-def wav_duration_seconds(path: Path) -> float:
-    """Return the playback duration of a PCM WAV file in seconds."""
-    with wave.open(str(path), "rb") as wf:
-        frames = wf.getnframes()
-        rate = wf.getframerate()
-        if rate <= 0:
-            raise ValueError(f"Invalid sample rate {rate} in {path}")
-        return frames / float(rate)
-
-
-def swap_symlink_atomic(link_path: Path, target: Path) -> None:
-    """Atomically replace link_path with a symlink pointing to target."""
-    link_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = link_path.parent / f".{link_path.name}.{os.getpid()}.tmp"
-    try:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        os.symlink(str(target.resolve()), str(tmp_path))
-        os.replace(str(tmp_path), str(link_path))
-    except Exception:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        raise
 
 
 def build_audio_sequence(
@@ -198,59 +175,31 @@ def build_audio_sequence(
     return total_frames / float(framerate)
 
 
-def prepare_call_audio(
-    output_path: Path,
-    response_path: Path,
-    jingle_path: Path | None = None,
-) -> tuple[float, bool]:
-    """Prepare the WAV read by baresip's aufile module for a flat-mode call.
-
-    When jingle_path exists and matches response_path's PCM format, concatenates
-    jingle + response atomically into output_path. Otherwise falls back to a
-    symlink pointing directly at response_path.
-
-    Returns (total_duration_seconds, used_jingle).
-    """
-    if jingle_path is not None and jingle_path.is_file():
-        try:
-            duration = build_audio_sequence(output_path, [jingle_path, response_path])
-            return duration, True
-        except ValueError as exc:
-            LOG.warning("%s; playing response only", exc)
-
-    duration = wav_duration_seconds(response_path)
-    swap_symlink_atomic(output_path, response_path)
-    return duration, False
-
-
 def _is_event_message(msg: dict) -> bool:
     ev = msg.get("event")
     return ev is True or str(ev).lower() == "true"
 
 
 class HelplineController:
-    """Manages call state and sends commands to baresip."""
+    """Manages two-path call state and sends commands to baresip."""
 
     def __init__(
         self,
         audio_dir: Path,
-        symlink_path: Path,
+        output_path: Path,
         send_command: Callable[[str, str, str], None],
         hangup_grace_s: float = DEFAULT_HANGUP_GRACE_S,
-        rng: random.Random | None = None,
-        jingle_path: Path | None = None,
         pause_seconds: float = DEFAULT_PAUSE_SECONDS,
+        rng: random.Random | None = None,
     ) -> None:
         self.audio_dir = audio_dir
-        self.symlink_path = symlink_path
-        self.jingle_path = jingle_path
+        self.output_path = output_path
         self.pause_seconds = max(0.0, pause_seconds)
         self.send_command = send_command
         self.hangup_grace_s = hangup_grace_s
         self.rng = rng or random.Random()
 
         self._lock = threading.Lock()
-        self._last_played: Path | None = None
         self._last_reject: Path | None = None
         self._last_ack: Path | None = None
         self._call_seq = 0
@@ -261,26 +210,14 @@ class HelplineController:
         self._hangup_timer: threading.Timer | None = None
         self._token_seq = 0
 
-    def _is_two_path_mode(self) -> bool:
-        return (self.audio_dir / "reject").is_dir() and (
-            self.audio_dir / "ack"
-        ).is_dir()
-
     def _prefix_segments(self) -> list[Path]:
-        segments: list[Path] = []
-        candidates: list[Path] = []
-        if self.jingle_path is not None:
-            candidates.append(self.jingle_path)
-        for name in ("jingle.wav", "welcome.wav"):
-            p = self.audio_dir / name
-            if p not in candidates:
-                candidates.append(p)
-        for p in candidates:
-            if p.is_file():
-                segments.append(p)
-        return segments
+        return [
+            p
+            for name in ("jingle.wav", "welcome.wav")
+            if (p := self.audio_dir / name).is_file()
+        ]
 
-    def _build_two_path_call(
+    def _build_call_segments(
         self, chosen_path: str | None = None
     ) -> tuple[str, Path, list[Path | float]]:
         reject_files = list_wav_files(self.audio_dir / "reject")
@@ -322,46 +259,34 @@ class HelplineController:
             self._hangup_timer.cancel()
             self._hangup_timer = None
 
-    def prime_symlink(self) -> None:
-        """Ensure the aufile path points at a valid WAV on startup."""
-        if self._is_two_path_mode():
-            reject_files = list_wav_files(self.audio_dir / "reject")
-            ack_files = list_wav_files(self.audio_dir / "ack")
-            if not reject_files and not ack_files:
-                LOG.warning(
-                    "No WAV files found in %s/reject or %s/ack yet",
-                    self.audio_dir,
-                    self.audio_dir,
-                )
-                return
-            primer = reject_files[0] if reject_files else ack_files[0]
-            segments: list[Path | float] = list(self._prefix_segments()) + [primer]
-            duration = build_audio_sequence(self.symlink_path, segments)
-            LOG.info(
-                "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs)",
-                self.symlink_path,
-                len(reject_files),
-                len(ack_files),
-                self.pause_seconds,
-                duration,
+    def _clear_active_call_locked(self) -> None:
+        self._cancel_timer_locked()
+        self._active_call_id = None
+        self._active_call_seq = None
+        self._active_clip = None
+        self._active_started_at = None
+
+    def prime_audio(self) -> None:
+        """Ensure the aufile output WAV exists and is valid on startup."""
+        reject_files = list_wav_files(self.audio_dir / "reject")
+        ack_files = list_wav_files(self.audio_dir / "ack")
+        if not reject_files and not ack_files:
+            LOG.warning(
+                "No WAV files found in %s/reject or %s/ack yet",
+                self.audio_dir,
+                self.audio_dir,
             )
             return
-
-        files = list_wav_files(self.audio_dir)
-        if not files:
-            LOG.warning("No WAV files found in %s yet", self.audio_dir)
-            return
-        duration, used_jingle = prepare_call_audio(
-            self.symlink_path, files[0], self.jingle_path
-        )
-        prefix = f"jingle ({self.jingle_path.name}) + " if used_jingle and self.jingle_path else ""
+        primer = reject_files[0] if reject_files else ack_files[0]
+        segments: list[Path | float] = list(self._prefix_segments()) + [primer]
+        duration = build_audio_sequence(self.output_path, segments)
         LOG.info(
-            "Primed %s with %s%s (%.2fs, %d response clip(s) available)",
-            self.symlink_path,
-            prefix,
-            files[0].name,
+            "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs)",
+            self.output_path,
+            len(reject_files),
+            len(ack_files),
+            self.pause_seconds,
             duration,
-            len(files),
         )
 
     def handle_message(self, msg: dict) -> None:
@@ -396,34 +321,13 @@ class HelplineController:
                 LOG.info("Ignoring concurrent incoming call (busy)")
                 return
 
-            if self._is_two_path_mode():
-                try:
-                    chosen_path, clip, segments = self._build_two_path_call()
-                    duration = build_audio_sequence(self.symlink_path, segments)
-                except Exception as exc:
-                    LOG.exception("Failed preparing two-path call audio: %s", exc)
-                    self.send_command("hangup", "", self._next_token("err"))
-                    return
-                log_label = f"path={chosen_path} clip={clip.name}"
-            else:
-                files = list_wav_files(self.audio_dir)
-                if not files:
-                    LOG.error("No WAV files in %s; rejecting call", self.audio_dir)
-                    self.send_command("hangup", "", self._next_token("empty"))
-                    return
-
-                clip = choose_response(files, self._last_played, rng=self.rng)
-                try:
-                    duration, used_jingle = prepare_call_audio(
-                        self.symlink_path, clip, self.jingle_path
-                    )
-                except Exception as exc:
-                    LOG.exception("Failed preparing clip %s: %s", clip, exc)
-                    self.send_command("hangup", "", self._next_token("err"))
-                    return
-
-                self._last_played = clip
-                log_label = f"jingle + {clip.name}" if used_jingle else clip.name
+            try:
+                chosen_path, clip, segments = self._build_call_segments()
+                duration = build_audio_sequence(self.output_path, segments)
+            except Exception as exc:
+                LOG.exception("Failed preparing call audio: %s", exc)
+                self.send_command("hangup", "", self._next_token("err"))
+                return
 
             self._call_seq += 1
             seq = self._call_seq
@@ -434,7 +338,13 @@ class HelplineController:
             self._cancel_timer_locked()
 
             wait_s = max(0.5, duration + self.hangup_grace_s)
-            LOG.info("Call #%d received -> playing %s (%.2fs)", seq, log_label, duration)
+            LOG.info(
+                "Call #%d received -> playing path=%s clip=%s (%.2fs)",
+                seq,
+                chosen_path,
+                clip.name,
+                duration,
+            )
             self.send_command("accept", "", self._next_token("accept"))
 
             timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
@@ -453,10 +363,7 @@ class HelplineController:
             except OSError as exc:
                 LOG.warning("Call #%d hangup send failed: %s", seq, exc)
             finally:
-                self._active_call_id = None
-                self._active_call_seq = None
-                self._active_clip = None
-                self._active_started_at = None
+                self._clear_active_call_locked()
 
     def _on_call_closed(self, msg: dict) -> None:
         call_id = str(msg.get("id", ""))
@@ -477,11 +384,7 @@ class HelplineController:
                     clip_name,
                     elapsed,
                 )
-                self._cancel_timer_locked()
-                self._active_call_id = None
-                self._active_call_seq = None
-                self._active_clip = None
-                self._active_started_at = None
+                self._clear_active_call_locked()
 
     def shutdown(self) -> None:
         with self._lock:
@@ -492,9 +395,8 @@ def run_client(
     host: str,
     port: int,
     audio_dir: Path,
-    symlink_path: Path,
+    output_path: Path,
     hangup_grace_s: float,
-    jingle_path: Path | None = None,
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
 ) -> int:
     stop_event = threading.Event()
@@ -522,13 +424,12 @@ def run_client(
 
         controller = HelplineController(
             audio_dir=audio_dir,
-            symlink_path=symlink_path,
+            output_path=output_path,
             send_command=send_command,
             hangup_grace_s=hangup_grace_s,
-            jingle_path=jingle_path,
             pause_seconds=pause_seconds,
         )
-        controller.prime_symlink()
+        controller.prime_audio()
 
         try:
             LOG.info("Connecting to baresip ctrl_tcp at %s:%d", host, port)
@@ -583,25 +484,19 @@ def parse_args() -> argparse.Namespace:
         "--audio-dir",
         type=Path,
         default=Path(__file__).resolve().parent / "audio",
-        help="Audio directory (two-path mode if reject/ and ack/ exist, else flat .wav dir)",
-    )
-    parser.add_argument(
-        "--jingle",
-        type=Path,
-        default=None,
-        help="Optional intro jingle .wav played before each random response",
+        help="Audio directory containing jingle/welcome/prompt-beep/beep.wav, reject/, and ack/",
     )
     parser.add_argument(
         "--pause-seconds",
         type=float,
         default=DEFAULT_PAUSE_SECONDS,
-        help="Seconds of silence after beep in two-path voicemail mode",
+        help="Seconds of silence after beep in voicemail path",
     )
     parser.add_argument(
-        "--symlink",
+        "--output-wav",
         type=Path,
-        default=DEFAULT_SYMLINK,
-        help="Path baresip aufile reads from",
+        default=DEFAULT_OUTPUT_WAV,
+        help="Combined WAV path read by baresip's aufile module",
     )
     parser.add_argument(
         "--hangup-grace",
@@ -613,7 +508,7 @@ def parse_args() -> argparse.Namespace:
         "--log-file",
         type=Path,
         default=None,
-        help="Optional append-only log file path",
+        help="Optional append-only rotating log file path",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     return parser.parse_args()
@@ -648,9 +543,8 @@ def main() -> int:
         host=args.host,
         port=args.port,
         audio_dir=args.audio_dir,
-        symlink_path=args.symlink,
+        output_path=args.output_wav,
         hangup_grace_s=args.hangup_grace,
-        jingle_path=args.jingle,
         pause_seconds=args.pause_seconds,
     )
 

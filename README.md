@@ -1,6 +1,6 @@
 # 40C3 Complaint Helpline
 
-Headless VoIP complaint helpline for EventPhone (extension `94163` — **WH1NE** on a phone keypad) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
+Headless VoIP complaint helpline for EventPhone (extension `94163`, which spells `WH1NE`) running on a Raspberry Pi 5 using **`baresip`** and a tiny stdlib-only Python controller (`helpline.py`), isolated under a dedicated unprivileged `helpline` system user with systemd sandboxing.
 
 When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and `"Welcome to the complaint helpline."` (`audio/welcome.wav`), then randomly picks one of two paths (50/50) and hangs up afterwards:
 
@@ -11,15 +11,14 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
 
 ```text
 .
-├── helpline.py                    # ctrl_tcp controller (auto-answer, random WAV, hangup)
+├── helpline.py                    # ctrl_tcp controller (two-path WAV assembly, auto-answer, hangup)
 ├── config/
 │   ├── baresip.config             # Headless baresip config (aufile, aubridge, ctrl_tcp, RTP 50000-50050)
 │   └── accounts.example           # EventPhone SIP account template (no secrets)
 ├── scripts/
-│   ├── convert_audio.sh           # Convert mp3/wav/ogg -> 16-bit 8 kHz mono PCM WAV
+│   ├── convert_audio.sh           # Convert audio -> 16-bit 8 kHz mono PCM WAV
 │   ├── generate_beep.py           # Synthesize the 1000 Hz voicemail beep (audio/beep.wav)
-│   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
-│   └── generate_placeholders.sh   # Generate 3 placeholder clips via espeak-ng
+│   └── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
 ├── systemd/
 │   ├── baresip-helpline.service   # Runs baresip -6 as unprivileged user `helpline`
 │   └── complaint-helpline.service # Runs helpline.py as unprivileged user `helpline`
@@ -38,7 +37,7 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
 
 1. **Install packages:**
    ```bash
-   sudo apt update && sudo apt install -y git baresip ffmpeg espeak-ng
+   sudo apt update && sudo apt install -y git baresip ffmpeg
    ```
 
 2. **Create dedicated unprivileged system user:**
@@ -50,16 +49,11 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
    ```bash
    sudo git clone https://github.com/mit-links/40c3-complaint-helpline.git /opt/40c3-complaint-helpline
    sudo chown -R "$USER:helpline" /opt/40c3-complaint-helpline
-   chmod 750 /opt/40c3-complaint-helpline
+   sudo find /opt/40c3-complaint-helpline -type d -exec chmod 2750 {} +
    cd /opt/40c3-complaint-helpline
    ```
 
-4. **Generate placeholder audio (for initial testing):**
-   ```bash
-   ./scripts/generate_placeholders.sh
-   ```
-
-5. **Configure EventPhone credentials (kept outside git):**
+4. **Configure EventPhone credentials (kept outside git):**
    ```bash
    sudo mkdir -p /etc/complaint-helpline
    sudo ln -sf /opt/40c3-complaint-helpline/config/baresip.config /etc/complaint-helpline/config
@@ -73,13 +67,13 @@ When someone calls in, it plays a 5-second intro jingle (`audio/jingle.wav`) and
    ```
    Get your 40C3 SIP password from **GURU3 → My Extensions → key icon next to `94163`**.
 
-6. **Allow EventPhone IPv6 SIP & RTP in `ufw`:**
+5. **Allow EventPhone IPv6 SIP & RTP in `ufw`:**
    ```bash
    sudo ufw allow from 2001:67c:20a1:2243:c70:6fff:fe63:1012 to any port 5060 proto udp comment 'EventPhone SIP v6'
    sudo ufw allow from 2001:67c:20a1:2243:c70:6fff:fe63:1012 to any port 50000:50050 proto udp comment 'EventPhone RTP v6'
    ```
 
-7. **Install and start systemd services:**
+6. **Install and start systemd services:**
    ```bash
    sudo cp systemd/baresip-helpline.service systemd/complaint-helpline.service /etc/systemd/system/
    sudo systemctl daemon-reload
@@ -93,27 +87,21 @@ sudo systemctl status baresip-helpline.service complaint-helpline.service
 tail -F /var/log/complaint-helpline/helpline.log
 ```
 
-`complaint-helpline.service` appends privacy-safe status and call logs (sequential call number, timestamp, clip played, duration, registration status) to `/var/log/complaint-helpline/helpline.log` using log rotation (5 MB × 3 backups). No caller numbers, SIP URIs, or SIP Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`) so caller URIs are not written to `journald` either.
+`complaint-helpline.service` appends privacy-safe status and call logs (sequential call number, timestamp, chosen path, clip played, duration, registration status) to `/var/log/complaint-helpline/helpline.log` using log rotation (5 MB × 3 backups). No caller numbers, SIP URIs, or SIP Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`) so caller URIs are not written to `journald` either.
 
 Look for `Registration event: REGISTER_OK (200 OK)` in the log, then test by calling `94163` from another EventPhone client or DECT phone.
 
-## Adding / Updating Response Audio
+## Adding / Updating Audio
 
 Convert any `.mp3`, `.wav`, `.ogg`, or `.m4a` file into baresip-ready 16-bit 8 kHz mono PCM WAV (with 0.3 s leading and 0.5 s trailing silence):
-
-```bash
-./scripts/convert_audio.sh path/to/recording1.mp3 path/to/recording2.wav
-```
-
-`helpline.py` rescans `audio/reject/` and `audio/ack/` on every incoming call, so replacing or adding `.wav` files takes effect immediately with no restart required. Response WAVs are tracked in git — push them and run `git pull` in `/opt/40c3-complaint-helpline` on the Pi. Temporary conversion output uses `.tmp` (not `.wav`) so half-written files are never picked up mid-call.
-
-To replace any prompt or clip with your own audio:
 
 ```bash
 ./scripts/convert_audio.sh -o audio/jingle.wav path/to/my-jingle.mp3
 ./scripts/convert_audio.sh -o audio/reject/03-custom.wav path/to/custom.mp3
 ./scripts/convert_audio.sh -o audio/ack/03-custom.wav path/to/custom.mp3
 ```
+
+`helpline.py` rescans `audio/reject/` and `audio/ack/` on every incoming call, so replacing or adding `.wav` files takes effect immediately after `git pull` on the Pi with no restart required.
 
 ## Updating Code on the Pi
 
