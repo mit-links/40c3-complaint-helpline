@@ -12,11 +12,13 @@ call, and hangs up once playback finishes.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, time as dt_time
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import random
+import shutil
 import signal
 import socket
 import threading
@@ -24,6 +26,7 @@ import time
 import wave
 from pathlib import Path
 from typing import Callable, Sequence
+from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("complaint-helpline")
 
@@ -32,9 +35,61 @@ DEFAULT_PORT = 4444
 DEFAULT_OUTPUT_WAV = Path("/var/lib/complaint-helpline/current.wav")
 DEFAULT_HANGUP_GRACE_S = 0.8
 DEFAULT_PAUSE_SECONDS = 5.0
+DEFAULT_QUIET_START = dt_time(1, 0)
+DEFAULT_QUIET_END = dt_time(10, 0)
+DEFAULT_TIMEZONE = "Europe/Berlin"
+DEFAULT_MAX_HOLD_QUEUE = 3
+DEFAULT_HOLD_LOOPS = 8
 MAX_NETSTRING_BYTES = 1_048_576
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
+
+
+def parse_hhmm(value: str) -> dt_time:
+    """Parse an HH:MM (24-hour) wall-clock time string."""
+    parts = value.strip().split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        raise ValueError(f"Invalid HH:MM time: {value!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Out-of-range HH:MM time: {value!r}")
+    return dt_time(hour, minute)
+
+
+def is_quiet_hours(
+    now: datetime | None = None,
+    start: dt_time = DEFAULT_QUIET_START,
+    end: dt_time = DEFAULT_QUIET_END,
+    tz_name: str = DEFAULT_TIMEZONE,
+) -> bool:
+    """Return True if now (in tz_name) falls within [start, end)."""
+    if start == end:
+        return False
+    tz = ZoneInfo(tz_name)
+    if now is None:
+        local_dt = datetime.now(tz)
+    elif now.tzinfo is None:
+        local_dt = now.replace(tzinfo=tz)
+    else:
+        local_dt = now.astimezone(tz)
+    cur = local_dt.time()
+    if start < end:
+        return start <= cur < end
+    return cur >= start or cur < end
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.copy.tmp"
+    try:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            tmp_path.unlink()
+        shutil.copyfile(src, tmp_path)
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        if tmp_path.exists() or tmp_path.is_symlink():
+            tmp_path.unlink()
+        raise
 
 
 def encode_netstring(payload: dict) -> bytes:
@@ -191,13 +246,26 @@ class HelplineController:
         hangup_grace_s: float = DEFAULT_HANGUP_GRACE_S,
         pause_seconds: float = DEFAULT_PAUSE_SECONDS,
         rng: random.Random | None = None,
+        quiet_start: dt_time = DEFAULT_QUIET_START,
+        quiet_end: dt_time = DEFAULT_QUIET_END,
+        timezone: str = DEFAULT_TIMEZONE,
+        max_hold_queue: int = DEFAULT_MAX_HOLD_QUEUE,
+        hold_loops: int = DEFAULT_HOLD_LOOPS,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.audio_dir = audio_dir
         self.output_path = output_path
+        self.hold_output_path = self.output_path.with_name("hold.wav")
         self.pause_seconds = max(0.0, pause_seconds)
         self.send_command = send_command
         self.hangup_grace_s = hangup_grace_s
         self.rng = rng or random.Random()
+        self.quiet_start = quiet_start
+        self.quiet_end = quiet_end
+        self.timezone = timezone
+        self.max_hold_queue = max(0, max_hold_queue)
+        self.hold_loops = max(1, hold_loops)
+        self.clock = clock
 
         self._lock = threading.Lock()
         self._last_reject: Path | None = None
@@ -207,8 +275,36 @@ class HelplineController:
         self._active_call_seq: int | None = None
         self._active_clip: Path | None = None
         self._active_started_at: float | None = None
+        self._hold_queue: list[dict] = []
         self._hangup_timer: threading.Timer | None = None
         self._token_seq = 0
+
+    def _is_quiet_now(self) -> bool:
+        now = self.clock() if self.clock is not None else None
+        return is_quiet_hours(
+            now=now,
+            start=self.quiet_start,
+            end=self.quiet_end,
+            tz_name=self.timezone,
+        )
+
+    def _hold_segments(self) -> list[Path]:
+        unit = [
+            p
+            for name in ("hold-prompt.wav", "hold-music.wav")
+            if (p := self.audio_dir / name).is_file()
+        ]
+        if not unit:
+            return []
+        return unit * self.hold_loops
+
+    def _ensure_hold_wav(self) -> float | None:
+        segments = self._hold_segments()
+        if not segments:
+            return None
+        if not self.hold_output_path.is_file():
+            return build_audio_sequence(self.hold_output_path, segments)
+        return None
 
     def _prefix_segments(self) -> list[Path]:
         return [
@@ -267,7 +363,13 @@ class HelplineController:
         self._active_started_at = None
 
     def prime_audio(self) -> None:
-        """Ensure the aufile output WAV exists and is valid on startup."""
+        """Ensure the aufile output WAV and looped hold WAV exist on startup."""
+        hold_segments = self._hold_segments()
+        hold_info = "none"
+        if hold_segments:
+            hold_dur = build_audio_sequence(self.hold_output_path, hold_segments)
+            hold_info = f"{hold_dur:.1f}s ({self.hold_loops} loops)"
+
         reject_files = list_wav_files(self.audio_dir / "reject")
         ack_files = list_wav_files(self.audio_dir / "ack")
         if not reject_files and not ack_files:
@@ -281,12 +383,16 @@ class HelplineController:
         segments: list[Path | float] = list(self._prefix_segments()) + [primer]
         duration = build_audio_sequence(self.output_path, segments)
         LOG.info(
-            "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs)",
+            "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs, hold=%s, quiet=%s-%s %s)",
             self.output_path,
             len(reject_files),
             len(ack_files),
             self.pause_seconds,
             duration,
+            hold_info,
+            self.quiet_start.strftime("%H:%M"),
+            self.quiet_end.strftime("%H:%M"),
+            self.timezone,
         )
 
     def handle_message(self, msg: dict) -> None:
@@ -299,9 +405,15 @@ class HelplineController:
         if event_type == "CALL_INCOMING":
             self._on_call_incoming(msg)
         elif event_type == "CALL_ESTABLISHED":
+            call_id = str(msg.get("id", ""))
             with self._lock:
-                if self._active_call_seq is not None:
+                if call_id == self._active_call_id and self._active_call_seq is not None:
                     LOG.info("Call #%d established", self._active_call_seq)
+                else:
+                    for entry in self._hold_queue:
+                        if entry["id"] == call_id:
+                            LOG.info("Call #%d established", entry["seq"])
+                            break
         elif event_type == "CALL_CLOSED":
             self._on_call_closed(msg)
         elif event_type in ("REGISTER_OK", "REGISTER_FAIL", "UNREGISTERING"):
@@ -315,10 +427,49 @@ class HelplineController:
         call_id = str(msg.get("id", ""))
 
         with self._lock:
-            if self._active_call_id is not None and self._active_call_id != call_id:
-                # Do not send hangup here — baresip enforces call_max_calls 1,
-                # and sending a bare hangup could terminate the active call.
-                LOG.info("Ignoring concurrent incoming call (busy)")
+            if call_id and (
+                call_id == self._active_call_id
+                or any(entry["id"] == call_id for entry in self._hold_queue)
+            ):
+                return
+
+            if self._active_call_id is not None:
+                quiet = self._is_quiet_now()
+                hold_available = bool(self._hold_segments())
+                if (
+                    quiet
+                    and hold_available
+                    and len(self._hold_queue) < self.max_hold_queue
+                ):
+                    try:
+                        self._ensure_hold_wav()
+                        _copy_file_atomic(self.hold_output_path, self.output_path)
+                    except Exception as exc:
+                        LOG.exception("Failed preparing hold audio: %s", exc)
+                        self.send_command("hangup", call_id, self._next_token("err"))
+                        return
+
+                    self._call_seq += 1
+                    seq = self._call_seq
+                    self._hold_queue.append(
+                        {"id": call_id, "seq": seq, "queued_at": time.monotonic()}
+                    )
+                    LOG.info(
+                        "Call #%d received -> placed on hold (queue=%d)",
+                        seq,
+                        len(self._hold_queue),
+                    )
+                    self.send_command("accept", call_id, self._next_token("hold"))
+                    return
+
+                reason = "escalation" if not quiet else (
+                    "hold-queue-full" if hold_available else "no-hold-audio"
+                )
+                LOG.info("Rejecting concurrent incoming call (busy, %s)", reason)
+                try:
+                    self.send_command("hangup", call_id, self._next_token("busy"))
+                except OSError as exc:
+                    LOG.warning("Busy reject send failed: %s", exc)
                 return
 
             try:
@@ -326,7 +477,7 @@ class HelplineController:
                 duration = build_audio_sequence(self.output_path, segments)
             except Exception as exc:
                 LOG.exception("Failed preparing call audio: %s", exc)
-                self.send_command("hangup", "", self._next_token("err"))
+                self.send_command("hangup", call_id, self._next_token("err"))
                 return
 
             self._call_seq += 1
@@ -345,7 +496,55 @@ class HelplineController:
                 clip.name,
                 duration,
             )
-            self.send_command("accept", "", self._next_token("accept"))
+            self.send_command("accept", call_id, self._next_token("accept"))
+
+            timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
+            timer.daemon = True
+            self._hangup_timer = timer
+            timer.start()
+
+    def _promote_next_held_locked(self) -> None:
+        while self._hold_queue and self._active_call_id is None:
+            entry = self._hold_queue.pop(0)
+            call_id = entry["id"]
+            seq = entry["seq"]
+            waited = max(0.0, time.monotonic() - entry["queued_at"])
+
+            try:
+                chosen_path, clip, segments = self._build_call_segments()
+                duration = build_audio_sequence(self.output_path, segments)
+            except Exception as exc:
+                LOG.exception("Failed preparing audio for held Call #%d: %s", seq, exc)
+                try:
+                    self.send_command("hangup", call_id, self._next_token("err"))
+                except OSError:
+                    pass
+                continue
+
+            self._active_call_id = call_id
+            self._active_call_seq = seq
+            self._active_clip = clip
+            self._active_started_at = time.monotonic()
+            self._cancel_timer_locked()
+
+            wait_s = max(0.5, duration + self.hangup_grace_s)
+            LOG.info(
+                "Call #%d promoted from hold (waited=%.2fs) -> playing path=%s clip=%s (%.2fs)",
+                seq,
+                waited,
+                chosen_path,
+                clip.name,
+                duration,
+            )
+            try:
+                self.send_command("callfind", call_id, self._next_token("find"))
+                self.send_command(
+                    "ausrc", f"aufile,{self.output_path}", self._next_token("ausrc")
+                )
+            except OSError as exc:
+                LOG.warning("Call #%d promote command failed: %s", seq, exc)
+                self._clear_active_call_locked()
+                continue
 
             timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
             timer.daemon = True
@@ -359,15 +558,27 @@ class HelplineController:
             self._hangup_timer = None
             LOG.info("Call #%d clip finished; hanging up", seq)
             try:
-                self.send_command("hangup", "", self._next_token("hangup"))
+                self.send_command("hangup", call_id, self._next_token("hangup"))
             except OSError as exc:
                 LOG.warning("Call #%d hangup send failed: %s", seq, exc)
             finally:
                 self._clear_active_call_locked()
+                self._promote_next_held_locked()
 
     def _on_call_closed(self, msg: dict) -> None:
         call_id = str(msg.get("id", ""))
         with self._lock:
+            for idx, entry in enumerate(self._hold_queue):
+                if entry["id"] == call_id:
+                    self._hold_queue.pop(idx)
+                    waited = max(0.0, time.monotonic() - entry["queued_at"])
+                    LOG.info(
+                        "Call #%d left hold queue (waited=%.2fs)",
+                        entry["seq"],
+                        waited,
+                    )
+                    return
+
             if self._active_call_id == call_id or (
                 self._active_call_id is not None and not call_id
             ):
@@ -385,6 +596,7 @@ class HelplineController:
                     elapsed,
                 )
                 self._clear_active_call_locked()
+                self._promote_next_held_locked()
 
     def shutdown(self) -> None:
         with self._lock:
@@ -398,6 +610,11 @@ def run_client(
     output_path: Path,
     hangup_grace_s: float,
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
+    quiet_start: dt_time = DEFAULT_QUIET_START,
+    quiet_end: dt_time = DEFAULT_QUIET_END,
+    timezone: str = DEFAULT_TIMEZONE,
+    max_hold_queue: int = DEFAULT_MAX_HOLD_QUEUE,
+    hold_loops: int = DEFAULT_HOLD_LOOPS,
 ) -> int:
     stop_event = threading.Event()
 
@@ -428,6 +645,11 @@ def run_client(
             send_command=send_command,
             hangup_grace_s=hangup_grace_s,
             pause_seconds=pause_seconds,
+            quiet_start=quiet_start,
+            quiet_end=quiet_end,
+            timezone=timezone,
+            max_hold_queue=max_hold_queue,
+            hold_loops=hold_loops,
         )
         controller.prime_audio()
 
@@ -505,6 +727,35 @@ def parse_args() -> argparse.Namespace:
         help="Extra seconds after WAV duration before hanging up",
     )
     parser.add_argument(
+        "--quiet-start",
+        type=parse_hhmm,
+        default=DEFAULT_QUIET_START,
+        help="Start of quiet hours hold queue (HH:MM, default 01:00)",
+    )
+    parser.add_argument(
+        "--quiet-end",
+        type=parse_hhmm,
+        default=DEFAULT_QUIET_END,
+        help="End of quiet hours hold queue (HH:MM, default 10:00)",
+    )
+    parser.add_argument(
+        "--timezone",
+        default=DEFAULT_TIMEZONE,
+        help="IANA timezone for quiet hours (default Europe/Berlin)",
+    )
+    parser.add_argument(
+        "--max-hold-queue",
+        type=int,
+        default=DEFAULT_MAX_HOLD_QUEUE,
+        help="Maximum concurrent held callers during quiet hours (default 3)",
+    )
+    parser.add_argument(
+        "--hold-loops",
+        type=int,
+        default=DEFAULT_HOLD_LOOPS,
+        help="Number of prompt+music loops pre-assembled into hold.wav (default 8)",
+    )
+    parser.add_argument(
         "--log-file",
         type=Path,
         default=None,
@@ -546,6 +797,11 @@ def main() -> int:
         output_path=args.output_wav,
         hangup_grace_s=args.hangup_grace,
         pause_seconds=args.pause_seconds,
+        quiet_start=args.quiet_start,
+        quiet_end=args.quiet_end,
+        timezone=args.timezone,
+        max_hold_queue=args.max_hold_queue,
+        hold_loops=args.hold_loops,
     )
 
 

@@ -235,6 +235,34 @@ class StatsTests(unittest.TestCase):
         self.assertTrue(bar_part.endswith(":"))
         self.assertTrue(scaled[2].endswith(" (~40)"))
 
+    def test_parse_hold_queue_and_busy_escalation_lines(self) -> None:
+        hold_log = """\
+2026-12-30 02:00:00,000 INFO complaint-helpline: Call #1 received -> playing path=reject clip=01-no-operator-available.wav (10.00s)
+2026-12-30 02:00:02,000 INFO complaint-helpline: Call #2 received -> placed on hold (queue=1)
+2026-12-30 02:00:03,000 INFO complaint-helpline: Call #3 received -> placed on hold (queue=2)
+2026-12-30 02:00:04,000 INFO complaint-helpline: Rejecting concurrent incoming call (busy, escalation)
+2026-12-30 02:00:06,000 INFO complaint-helpline: Call #2 left hold queue (waited=4.00s)
+2026-12-30 02:00:10,000 INFO complaint-helpline: Call #1 clip finished; hanging up
+2026-12-30 02:00:10,010 INFO complaint-helpline: Call #1 ended (clip=01-no-operator-available.wav elapsed=10.01s)
+2026-12-30 02:00:10,020 INFO complaint-helpline: Call #3 promoted from hold (waited=7.02s) -> playing path=voicemail clip=02-duly-noted.wav (22.00s)
+2026-12-30 02:00:32,020 INFO complaint-helpline: Call #3 clip finished; hanging up
+2026-12-30 02:00:32,030 INFO complaint-helpline: Call #3 ended (clip=02-duly-noted.wav elapsed=22.01s)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(hold_log, encoding="utf-8")
+            now = datetime(2026, 12, 30, 2, 30, 0)
+            result = stats.parse_logs([log], now=now)
+            self.assertEqual(result["total_calls"], 3)
+            self.assertEqual(result["held_calls"], 2)
+            self.assertEqual(result["hold_abandoned"], 1)
+            self.assertEqual(result["busy_calls"], 1)
+            self.assertEqual(result["completed_calls"], 2)
+            self.assertEqual(result["early_hangups"], 1)
+            self.assertEqual(result["by_path"], {"reject": 1, "voicemail": 1})
+            rendered = stats.format_stats(result, now=now)
+            self.assertIn("Total calls:     3 (busy ignored: 1, held: 2, left hold: 1)", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

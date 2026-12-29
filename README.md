@@ -9,6 +9,10 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 - **Instant rejection (`path=reject`):** random clip from `audio/reject/` (e.g. `no-operator-available`, `mailbox-full`, `infinite-queue`, ...).
 - **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (e.g. `sorry-to-hear-that`, `duly-noted`, `routed-to-dev-null`, ...).
 
+**Concurrent callers:**
+- **10:00–01:00 (`Europe/Berlin`):** a 2nd concurrent call is rejected with `486 Rejected` so EventPhone forwards it to the configured busy target (e.g. escalation call group).
+- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow as the active call finishes.
+
 ## Logs & Stats
 
 Logs are written to `/var/log/complaint-helpline/helpline.log` (readable without `sudo`, rotated at 5 MB × 3 backups: `.1`..`.3`).
@@ -113,6 +117,7 @@ Only sequential call numbers, timestamps, chosen paths, clip names, durations, a
 ├── scripts/
 │   ├── convert_audio.sh           # Convert audio -> 16-bit 8 kHz mono PCM WAV
 │   ├── generate_beep.py           # Synthesize the 1000 Hz voicemail beep (audio/beep.wav)
+│   ├── generate_hold_music.py     # Synthesize 10s elevator music loop (audio/hold-music.wav)
 │   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
 │   └── stats.py                   # On-demand call statistics from helpline.log*
 ├── systemd/
@@ -123,6 +128,8 @@ Only sequential call numbers, timestamps, chosen paths, clip names, durations, a
 │   ├── welcome.wav                # "Welcome to the complaint helpline."
 │   ├── prompt-beep.wav            # "Please state your complaint after the beep."
 │   ├── beep.wav                   # 1000 Hz voicemail beep
+│   ├── hold-prompt.wav            # Quiet-hours hold announcement
+│   ├── hold-music.wav             # 10s elevator music loop for hold queue
 │   ├── reject/                    # Path 1 clips (randomly picked)
 │   └── ack/                       # Path 2 clips after beep + 5s pause (randomly picked)
 └── tests/

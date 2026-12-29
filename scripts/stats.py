@@ -30,7 +30,14 @@ TWO_PATH_CALL_RE = re.compile(
 LEGACY_CALL_RE = re.compile(
     r"^Call #(?P<seq>\d+) received -> playing (?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
 )
-BUSY_RE = re.compile(r"^Ignoring concurrent incoming call \(busy\)$")
+BUSY_RE = re.compile(r"^(?:Ignoring|Rejecting) concurrent incoming call \(busy.*\)$")
+HOLD_RE = re.compile(r"^Call #(?P<seq>\d+) received -> placed on hold \(queue=(?P<queue>\d+)\)$")
+PROMOTED_RE = re.compile(
+    r"^Call #(?P<seq>\d+) promoted from hold \(waited=(?P<waited>\d+(?:\.\d+)?)s\) -> playing path=(?P<path>\S+) clip=(?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
+)
+HOLD_LEFT_RE = re.compile(
+    r"^Call #(?P<seq>\d+) left hold queue \(waited=(?P<waited>\d+(?:\.\d+)?)s\)$"
+)
 TIMER_FINISHED_RE = re.compile(r"^Call #(?P<seq>\d+) clip finished; hanging up$")
 CALL_ENDED_RE = re.compile(
     r"^Call #(?P<seq>\d+) ended \(clip=(?P<clip>\S+) elapsed=(?P<elapsed>\d+(?:\.\d+)?)s\)$"
@@ -171,6 +178,8 @@ def parse_logs(
     """Parse one or more helpline log files and return aggregated statistics."""
     total_calls = 0
     busy_calls = 0
+    held_calls = 0
+    hold_abandoned = 0
     completed_calls = 0
     early_hangups = 0
     listen_durations: list[float] = []
@@ -250,6 +259,39 @@ def parse_logs(
                     busy_calls += 1
                     continue
 
+                m_hold = HOLD_RE.match(msg)
+                if m_hold:
+                    total_calls += 1
+                    held_calls += 1
+                    by_day[ts_str[:10]] += 1
+                    by_hour[f"{ts_str[:13]}:00"] += 1
+                    if first_call is None or ts_str < first_call:
+                        first_call = ts_str
+                    if last_call is None or ts_str > last_call:
+                        last_call = ts_str
+                    continue
+
+                m_promoted = PROMOTED_RE.match(msg)
+                if m_promoted:
+                    _finalize_pending()
+                    seq = int(m_promoted.group("seq"))
+                    call_path = m_promoted.group("path")
+                    clip = m_promoted.group("clip")
+                    expected_dur = float(m_promoted.group("dur"))
+                    by_path[call_path] += 1
+                    by_clip[clip] += 1
+                    pending_call = {
+                        "seq": seq,
+                        "expected_dur": expected_dur,
+                        "timer_finished": False,
+                    }
+                    continue
+
+                if HOLD_LEFT_RE.match(msg):
+                    hold_abandoned += 1
+                    early_hangups += 1
+                    continue
+
                 m_timer = TIMER_FINISHED_RE.match(msg)
                 if m_timer:
                     if pending_call is not None and pending_call["seq"] == int(
@@ -290,6 +332,8 @@ def parse_logs(
         "files_read": [str(p) for p in paths],
         "total_calls": total_calls,
         "busy_calls": busy_calls,
+        "held_calls": held_calls,
+        "hold_abandoned": hold_abandoned,
         "completed_calls": completed_calls,
         "early_hangups": early_hangups,
         "avg_listen_seconds": avg_listen,
@@ -315,11 +359,19 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
             lines.append(f"Busy calls ignored: {busy}")
         return "\n".join(lines)
 
+    total_detail = f"busy ignored: {busy}"
+    held = stats.get("held_calls", 0)
+    hold_left = stats.get("hold_abandoned", 0)
+    if held:
+        total_detail += f", held: {held}"
+    if hold_left:
+        total_detail += f", left hold: {hold_left}"
+
     lines = [
         "40C3 Complaint Helpline Stats",
         "=============================",
         f"Period:          {stats['first_call']} -> {stats['last_call']}",
-        f"Total calls:     {total} (busy ignored: {busy})",
+        f"Total calls:     {total} ({total_detail})",
         f"Completed:       {stats['completed_calls']} | Early hangups: {stats['early_hangups']}",
     ]
 

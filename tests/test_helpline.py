@@ -1,3 +1,4 @@
+from datetime import datetime, time as dt_time, timezone
 import logging
 import random
 import tempfile
@@ -13,6 +14,7 @@ from helpline import (
     choose_response,
     configure_logging,
     encode_netstring,
+    is_quiet_hours,
 )
 
 
@@ -107,6 +109,7 @@ class HelplineTests(unittest.TestCase):
                 send_command=lambda cmd, params, token: sent.append((cmd, params)),
                 hangup_grace_s=0.5,
                 rng=random.Random(1),
+                clock=lambda: datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc),
             )
             ctrl.handle_message(
                 {"event": "true", "type": "CALL_INCOMING", "id": "call-1"}
@@ -115,7 +118,7 @@ class HelplineTests(unittest.TestCase):
                 {"event": "true", "type": "CALL_INCOMING", "id": "call-2"}
             )
             ctrl.shutdown()
-            self.assertEqual(sent, [("accept", "")])
+            self.assertEqual(sent, [("accept", "call-1"), ("hangup", "call-2")])
 
     def test_hangup_timer_clears_state_and_handles_oserror(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +136,7 @@ class HelplineTests(unittest.TestCase):
                 {"event": "true", "type": "CALL_INCOMING", "id": "call-1"}
             )
             ctrl._on_hangup_timer("call-1", 1)
-            self.assertEqual(sent, [("accept", ""), ("hangup", "")])
+            self.assertEqual(sent, [("accept", "call-1"), ("hangup", "call-1")])
             self.assertIsNone(ctrl._active_call_id)
             self.assertIsNone(ctrl._active_call_seq)
             ctrl.shutdown()
@@ -227,6 +230,89 @@ class HelplineTests(unittest.TestCase):
             self.assertNotIn("7777", content)
             self.assertNotIn("peeruri", content)
             self.assertNotIn("secret-", content)
+
+    def test_is_quiet_hours_and_timezone(self) -> None:
+        # 2026-12-30 is CET (UTC+1)
+        self.assertFalse(
+            is_quiet_hours(datetime(2026, 12, 29, 23, 59, tzinfo=timezone.utc))
+        )  # 00:59 CET
+        self.assertTrue(
+            is_quiet_hours(datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc))
+        )  # 01:00 CET
+        self.assertTrue(
+            is_quiet_hours(datetime(2026, 12, 30, 8, 59, tzinfo=timezone.utc))
+        )  # 09:59 CET
+        self.assertFalse(
+            is_quiet_hours(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc))
+        )  # 10:00 CET
+        # Midnight-wrapping window
+        self.assertTrue(
+            is_quiet_hours(
+                datetime(2026, 12, 30, 23, 30, tzinfo=timezone.utc),
+                start=dt_time(22, 0),
+                end=dt_time(2, 0),
+            )
+        )  # 00:30 CET
+
+    def test_quiet_hours_hold_queue_and_fifo_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = make_two_path_audio(root)
+            make_wav(audio / "hold-prompt.wav", seconds=0.3)
+            make_wav(audio / "hold-music.wav", seconds=0.5)
+            out = root / "current.wav"
+            sent: list[tuple[str, str]] = []
+            # 03:00 CET = 02:00 UTC -> quiet hours
+            ctrl = HelplineController(
+                audio_dir=audio,
+                output_path=out,
+                send_command=lambda cmd, params, token: sent.append((cmd, params)),
+                hangup_grace_s=0.5,
+                rng=random.Random(2),
+                max_hold_queue=2,
+                hold_loops=2,
+                clock=lambda: datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc),
+            )
+            ctrl.prime_audio()
+            self.assertAlmostEqual(wav_duration(ctrl.hold_output_path), 1.6, places=2)
+
+            # Call 1 accepted normally
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
+            # Calls 2 & 3 placed on hold
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c2"})
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c3"})
+            # Call 4 exceeds max_hold_queue=2 -> busy rejected
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c4"})
+
+            self.assertEqual(
+                sent,
+                [
+                    ("accept", "c1"),
+                    ("accept", "c2"),
+                    ("accept", "c3"),
+                    ("hangup", "c4"),
+                ],
+            )
+            self.assertAlmostEqual(wav_duration(out), 1.6, places=2)
+
+            # Call 2 hangs up while still on hold -> removed without disturbing c1
+            sent.clear()
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c2"})
+            self.assertEqual(sent, [])
+            self.assertEqual([e["id"] for e in ctrl._hold_queue], ["c3"])
+
+            # Call 1 ends -> Call 3 promoted via callfind + ausrc
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c1"})
+            self.assertEqual(
+                sent,
+                [
+                    ("callfind", "c3"),
+                    ("ausrc", f"aufile,{out}"),
+                ],
+            )
+            self.assertEqual(ctrl._active_call_id, "c3")
+            self.assertEqual(ctrl._hold_queue, [])
+            ctrl.shutdown()
 
 
 if __name__ == "__main__":
