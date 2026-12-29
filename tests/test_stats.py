@@ -127,6 +127,7 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(data["total_calls"], 4)
             self.assertEqual(data["completed_calls"], 2)
             self.assertEqual(len(data["last_24h"]), 24)
+            self.assertIn("current_hour_projected", data)
             self.assertIn("Last 24h (hourly,", text)
 
             empty_log = Path(tmp) / "empty.log"
@@ -188,6 +189,51 @@ class StatsTests(unittest.TestCase):
             self.assertIn("  12-28 19:00    3 | ###", rendered)
             self.assertIn("  12-29 01:00    1 | #", rendered)
             self.assertNotIn("By hour:", rendered)
+
+    def test_project_current_hour_edge_cases(self) -> None:
+        self.assertIsNone(
+            stats.project_current_hour(5, datetime(2026, 12, 29, 20, 4, 59))
+        )
+        self.assertIsNone(
+            stats.project_current_hour(0, datetime(2026, 12, 29, 20, 30, 0))
+        )
+        self.assertEqual(
+            stats.project_current_hour(4, datetime(2026, 12, 29, 20, 30, 0)), 8
+        )
+        self.assertEqual(
+            stats.project_current_hour(4, datetime(2026, 12, 29, 20, 59, 59)), 4
+        )
+
+    def test_histogram_projection_unscaled_and_scaled(self) -> None:
+        buckets = [
+            ("2026-12-29 18:00", 7),
+            ("2026-12-29 19:00", 4),
+        ]
+        unscaled = stats.format_last_24h_histogram(
+            buckets, max_width=32, projected_last=8
+        )
+        self.assertEqual(
+            unscaled[0], "Last 24h (hourly, 11 calls; : = projected):"
+        )
+        self.assertEqual(unscaled[1], "  12-29 18:00    7 | #######")
+        self.assertEqual(unscaled[2], "  12-29 19:00    4 | ####:::: (~8)")
+
+        scaled_buckets = [
+            ("2026-12-29 18:00", 20),
+            ("2026-12-29 19:00", 10),
+        ]
+        scaled = stats.format_last_24h_histogram(
+            scaled_buckets, max_width=32, projected_last=40
+        )
+        self.assertEqual(
+            scaled[0],
+            "Last 24h (hourly, 30 calls; : = projected) [scaled to 32 cols]:",
+        )
+        bar_part = scaled[2].split("| ", 1)[1].split(" ", 1)[0]
+        self.assertEqual(len(bar_part), 32)
+        self.assertTrue(bar_part.startswith("#"))
+        self.assertTrue(bar_part.endswith(":"))
+        self.assertTrue(scaled[2].endswith(" (~40)"))
 
 
 if __name__ == "__main__":

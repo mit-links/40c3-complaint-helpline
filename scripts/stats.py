@@ -19,6 +19,7 @@ from typing import Sequence
 
 DEFAULT_LOG_PATH = Path("/var/log/complaint-helpline/helpline.log")
 HISTOGRAM_MAX_WIDTH = 32
+MIN_PROJECTION_SECONDS = 300
 
 LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3}\s+\w+\s+complaint-helpline:\s+(?P<msg>.*)$"
@@ -104,27 +105,60 @@ def build_last_24h_buckets(
     return buckets
 
 
+def project_current_hour(count: int, now: datetime) -> int | None:
+    """Extrapolate the ongoing hour's call count to a full 60 minutes."""
+    elapsed = now.minute * 60 + now.second
+    if count <= 0 or elapsed < MIN_PROJECTION_SECONDS:
+        return None
+    return round(count * 3600.0 / elapsed)
+
+
 def format_last_24h_histogram(
-    buckets: Sequence[tuple[str, int]], max_width: int = HISTOGRAM_MAX_WIDTH
+    buckets: Sequence[tuple[str, int]],
+    max_width: int = HISTOGRAM_MAX_WIDTH,
+    projected_last: int | None = None,
 ) -> list[str]:
     """Render a pure-ASCII horizontal hourly histogram for the last 24 hours."""
     total_24h = sum(count for _, count in buckets)
-    max_count = max((count for _, count in buckets), default=0)
+    show_proj = (
+        bool(buckets)
+        and projected_last is not None
+        and projected_last > buckets[-1][1]
+    )
+    max_candidates = [count for _, count in buckets]
+    if show_proj and projected_last is not None:
+        max_candidates.append(projected_last)
+    max_val = max(max_candidates, default=0)
+
     unit = "call" if total_24h == 1 else "calls"
-    header = f"Last 24h (hourly, {total_24h} {unit}):"
-    if max_count > max_width:
-        header = f"Last 24h (hourly, {total_24h} {unit}) [scaled to {max_width} cols]:"
+    header = f"Last 24h (hourly, {total_24h} {unit}"
+    if show_proj:
+        header += "; : = projected"
+    header += ")"
+    if max_val > max_width:
+        header += f" [scaled to {max_width} cols]"
+    header += ":"
 
     lines = [header]
-    for hour_key, count in buckets:
+    last_idx = len(buckets) - 1
+    for idx, (hour_key, count) in enumerate(buckets):
         label = hour_key[5:]
         if count == 0:
-            bar = ""
-        elif max_count <= max_width:
-            bar = "#" * count
+            obs_len = 0
+        elif max_val <= max_width:
+            obs_len = count
         else:
-            bar_len = max(1, round((count / max_count) * max_width))
-            bar = "#" * bar_len
+            obs_len = max(1, round((count / max_val) * max_width))
+
+        if show_proj and projected_last is not None and idx == last_idx:
+            if max_val <= max_width:
+                proj_total_len = projected_last
+            else:
+                proj_total_len = max(obs_len, round((projected_last / max_val) * max_width))
+            ext_len = max(0, proj_total_len - obs_len)
+            bar = "#" * obs_len + ":" * ext_len + f" (~{projected_last})"
+        else:
+            bar = "#" * obs_len
         lines.append(f"  {label} {count:>4} | {bar}".rstrip())
     return lines
 
@@ -248,6 +282,10 @@ def parse_logs(
         else None
     )
 
+    ref_now = now or datetime.now()
+    last_24h_buckets = build_last_24h_buckets(dict(by_hour), now=ref_now)
+    projected_current = project_current_hour(last_24h_buckets[-1][1], ref_now)
+
     return {
         "files_read": [str(p) for p in paths],
         "total_calls": total_calls,
@@ -261,7 +299,8 @@ def parse_logs(
         "by_clip": _sorted_counts(by_clip),
         "by_day": dict(sorted(by_day.items())),
         "by_hour": dict(sorted(by_hour.items())),
-        "last_24h": dict(build_last_24h_buckets(dict(by_hour), now=now)),
+        "last_24h": dict(last_24h_buckets),
+        "current_hour_projected": projected_current,
     }
 
 
@@ -307,9 +346,12 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
     lines.append("")
     if now is None and "last_24h" in stats:
         buckets = list(stats["last_24h"].items())
+        projected = stats.get("current_hour_projected")
     else:
-        buckets = build_last_24h_buckets(stats["by_hour"], now=now)
-    lines.extend(format_last_24h_histogram(buckets))
+        ref_now = now or datetime.now()
+        buckets = build_last_24h_buckets(stats["by_hour"], now=ref_now)
+        projected = project_current_hour(buckets[-1][1], ref_now)
+    lines.extend(format_last_24h_histogram(buckets, projected_last=projected))
 
     return "\n".join(lines)
 
