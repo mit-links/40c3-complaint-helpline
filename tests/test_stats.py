@@ -126,6 +126,8 @@ class StatsTests(unittest.TestCase):
             data = json.loads(buf.getvalue())
             self.assertEqual(data["total_calls"], 4)
             self.assertEqual(data["completed_calls"], 2)
+            self.assertEqual(len(data["last_24h"]), 24)
+            self.assertIn("Last 24h (hourly,", text)
 
             empty_log = Path(tmp) / "empty.log"
             empty_log.write_text(
@@ -137,6 +139,55 @@ class StatsTests(unittest.TestCase):
                 rc = stats.main([str(empty_log)])
             self.assertEqual(rc, 0)
             self.assertIn("No calls found in the inspected log(s).", buf.getvalue())
+
+    def test_last_24h_buckets_and_histogram_unscaled(self) -> None:
+        by_hour = {
+            "2026-12-28 19:00": 3,  # >24h old relative to 2026-12-29 20:30
+            "2026-12-28 21:00": 1,  # oldest bucket in window
+            "2026-12-29 01:00": 4,
+            "2026-12-29 20:00": 2,  # newest bucket in window
+        }
+        now = datetime(2026, 12, 29, 20, 30, 0)
+        buckets = stats.build_last_24h_buckets(by_hour, now=now)
+
+        self.assertEqual(len(buckets), 24)
+        self.assertEqual(buckets[0], ("2026-12-28 21:00", 1))
+        self.assertEqual(buckets[-1], ("2026-12-29 20:00", 2))
+        self.assertNotIn("2026-12-28 19:00", dict(buckets))
+        self.assertEqual(dict(buckets)["2026-12-29 00:00"], 0)
+
+        lines = stats.format_last_24h_histogram(buckets)
+        self.assertEqual(lines[0], "Last 24h (hourly, 7 calls):")
+        self.assertEqual(lines[1], "  12-28 21:00    1 | #")
+        self.assertEqual(lines[2], "  12-28 22:00    0 |")
+        self.assertIn("  12-29 01:00    4 | ####", lines)
+        self.assertEqual(lines[-1], "  12-29 20:00    2 | ##")
+
+    def test_last_24h_histogram_scaled(self) -> None:
+        buckets = [
+            ("2026-12-29 18:00", 1),
+            ("2026-12-29 19:00", 64),
+            ("2026-12-29 20:00", 0),
+        ]
+        lines = stats.format_last_24h_histogram(buckets, max_width=32)
+        self.assertEqual(
+            lines[0], "Last 24h (hourly, 65 calls) [scaled to 32 cols]:"
+        )
+        self.assertEqual(lines[1], "  12-29 18:00    1 | #")
+        self.assertEqual(lines[2], "  12-29 19:00   64 | " + "#" * 32)
+        self.assertEqual(lines[3], "  12-29 20:00    0 |")
+
+    def test_format_stats_includes_last_24h_histogram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(SAMPLE_LOG, encoding="utf-8")
+            now = datetime(2026, 12, 29, 12, 15, 0)
+            result = stats.parse_logs([log], now=now)
+            rendered = stats.format_stats(result, now=now)
+            self.assertIn("Last 24h (hourly, 4 calls):", rendered)
+            self.assertIn("  12-28 19:00    3 | ###", rendered)
+            self.assertIn("  12-29 01:00    1 | #", rendered)
+            self.assertNotIn("By hour:", rendered)
 
 
 if __name__ == "__main__":

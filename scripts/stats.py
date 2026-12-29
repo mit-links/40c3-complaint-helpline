@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -18,6 +18,7 @@ import sys
 from typing import Sequence
 
 DEFAULT_LOG_PATH = Path("/var/log/complaint-helpline/helpline.log")
+HISTOGRAM_MAX_WIDTH = 32
 
 LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3}\s+\w+\s+complaint-helpline:\s+(?P<msg>.*)$"
@@ -91,7 +92,48 @@ def _sorted_counts(counter: Counter[str]) -> dict[str, int]:
     return dict(sorted(counter.items(), key=lambda item: (-item[1], item[0])))
 
 
-def parse_logs(paths: Sequence[Path], since: datetime | None = None) -> dict:
+def build_last_24h_buckets(
+    by_hour: dict[str, int], now: datetime | None = None
+) -> list[tuple[str, int]]:
+    """Return 24 chronological (YYYY-MM-DD HH:00, count) buckets ending at now."""
+    end_hour = (now or datetime.now()).replace(minute=0, second=0, microsecond=0)
+    buckets: list[tuple[str, int]] = []
+    for offset in range(23, -1, -1):
+        hour_key = (end_hour - timedelta(hours=offset)).strftime("%Y-%m-%d %H:00")
+        buckets.append((hour_key, by_hour.get(hour_key, 0)))
+    return buckets
+
+
+def format_last_24h_histogram(
+    buckets: Sequence[tuple[str, int]], max_width: int = HISTOGRAM_MAX_WIDTH
+) -> list[str]:
+    """Render a pure-ASCII horizontal hourly histogram for the last 24 hours."""
+    total_24h = sum(count for _, count in buckets)
+    max_count = max((count for _, count in buckets), default=0)
+    unit = "call" if total_24h == 1 else "calls"
+    header = f"Last 24h (hourly, {total_24h} {unit}):"
+    if max_count > max_width:
+        header = f"Last 24h (hourly, {total_24h} {unit}) [scaled to {max_width} cols]:"
+
+    lines = [header]
+    for hour_key, count in buckets:
+        label = hour_key[5:]
+        if count == 0:
+            bar = ""
+        elif max_count <= max_width:
+            bar = "#" * count
+        else:
+            bar_len = max(1, round((count / max_count) * max_width))
+            bar = "#" * bar_len
+        lines.append(f"  {label} {count:>4} | {bar}".rstrip())
+    return lines
+
+
+def parse_logs(
+    paths: Sequence[Path],
+    since: datetime | None = None,
+    now: datetime | None = None,
+) -> dict:
     """Parse one or more helpline log files and return aggregated statistics."""
     total_calls = 0
     busy_calls = 0
@@ -219,10 +261,11 @@ def parse_logs(paths: Sequence[Path], since: datetime | None = None) -> dict:
         "by_clip": _sorted_counts(by_clip),
         "by_day": dict(sorted(by_day.items())),
         "by_hour": dict(sorted(by_hour.items())),
+        "last_24h": dict(build_last_24h_buckets(dict(by_hour), now=now)),
     }
 
 
-def format_stats(stats: dict) -> str:
+def format_stats(stats: dict, now: datetime | None = None) -> str:
     """Format aggregated call stats as a concise human-readable report."""
     total = stats["total_calls"]
     busy = stats["busy_calls"]
@@ -262,9 +305,11 @@ def format_stats(stats: dict) -> str:
         lines.append(f"  {day}  {count:>4}")
 
     lines.append("")
-    lines.append("By hour:")
-    for hour, count in stats["by_hour"].items():
-        lines.append(f"  {hour}  {count:>4}")
+    if now is None and "last_24h" in stats:
+        buckets = list(stats["last_24h"].items())
+    else:
+        buckets = build_last_24h_buckets(stats["by_hour"], now=now)
+    lines.extend(format_last_24h_histogram(buckets))
 
     return "\n".join(lines)
 
