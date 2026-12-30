@@ -272,6 +272,14 @@ class HelplineTests(unittest.TestCase):
                         "param": "200 OK\nCall #99 fake\x1b[31m",
                     }
                 )
+                # Registration events without param must not log accountaor
+                ctrl.handle_message(
+                    {
+                        "event": True,
+                        "type": "UNREGISTERING",
+                        "accountaor": "sip:88888@voip6.eventphone.de",
+                    }
+                )
 
                 seen_paths: set[str] = set()
                 for i in range(12):
@@ -322,6 +330,7 @@ class HelplineTests(unittest.TestCase):
             self.assertIn("path=voicemail", content)
             self.assertIn("established", content)
             self.assertNotIn("7777", content)
+            self.assertNotIn("88888", content)
             self.assertNotIn("99999", content)
             self.assertNotIn("peeruri", content)
             self.assertNotIn("secret-", content)

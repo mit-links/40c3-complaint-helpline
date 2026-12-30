@@ -286,7 +286,6 @@ class HelplineController:
         self._active_call_seq: int | None = None
         self._active_clip: Path | None = None
         self._active_started_at: float | None = None
-        self._active_wav_path: Path | None = None
         self._closing_call_id: str | None = None
         self._hold_queue: list[dict] = []
         self._pending_promote: dict | None = None
@@ -375,27 +374,11 @@ class HelplineController:
     def _clear_active_call_locked(self) -> None:
         self._cancel_timer_locked()
         self._cancel_fallback_timer_locked()
-        wav_path = self._active_wav_path
         self._active_call_id = None
         self._active_call_seq = None
         self._active_clip = None
         self._active_started_at = None
-        self._active_wav_path = None
         self._closing_call_id = None
-        if wav_path is not None and wav_path != self.output_path:
-            _unlink_quietly(wav_path)
-
-    def _cleanup_stale_call_wavs(self) -> None:
-        parent = self.output_path.parent
-        if not parent.is_dir():
-            return
-        for entry in parent.iterdir():
-            if (
-                entry.is_file()
-                and entry.name.startswith("call-")
-                and entry.suffix == ".wav"
-            ):
-                _unlink_quietly(entry)
 
     def _track_inflight_locked(
         self, token: str, cmd: str, call_id: str, seq: int | None
@@ -405,7 +388,6 @@ class HelplineController:
     def prime_audio(self) -> None:
         """Ensure the aufile output WAV and looped hold WAV exist on startup."""
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cleanup_stale_call_wavs()
 
         hold_segments = self._hold_segments()
         hold_info = "none"
@@ -460,7 +442,7 @@ class HelplineController:
         elif event_type == "CALL_CLOSED":
             self._on_call_closed(msg)
         elif event_type in ("REGISTER_OK", "REGISTER_FAIL", "UNREGISTERING"):
-            detail = _sanitize_log_text(msg.get("param", msg.get("accountaor", "")))
+            detail = _sanitize_log_text(msg.get("param", ""))
             LOG.info("Registration event: %s (%s)", event_type, detail)
 
     def _on_response(self, msg: dict) -> None:
@@ -554,7 +536,6 @@ class HelplineController:
         self._active_call_seq = seq
         self._active_clip = clip
         self._active_started_at = time.monotonic()
-        self._active_wav_path = None
         self._closing_call_id = None
         self._cancel_timer_locked()
         self._cancel_fallback_timer_locked()
@@ -680,7 +661,6 @@ class HelplineController:
             self._active_call_seq = next_seq
             self._active_clip = clip
             self._active_started_at = time.monotonic()
-            self._active_wav_path = None
             self._closing_call_id = None
             self._cancel_timer_locked()
             self._cancel_fallback_timer_locked()
@@ -838,12 +818,10 @@ class HelplineController:
                 call_ids.append(entry["id"])
             self._hold_queue.clear()
             self._inflight.clear()
-            wav_path = self._active_wav_path
             self._active_call_id = None
             self._active_call_seq = None
             self._active_clip = None
             self._active_started_at = None
-            self._active_wav_path = None
             self._closing_call_id = None
 
             for cid in call_ids:
@@ -851,8 +829,6 @@ class HelplineController:
                     self.send_command("hangup", cid, self._next_token("shutdown"))
                 except OSError:
                     pass
-            if wav_path is not None and wav_path != self.output_path:
-                _unlink_quietly(wav_path)
 
 
 def run_client(
