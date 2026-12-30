@@ -11,7 +11,7 @@ UMask=0077
 ExecStart=/usr/bin/baresip -6 -f /etc/complaint-helpline
 StandardInput=null
 StandardOutput=null
-StandardError=journal
+StandardError=null
 Restart=always
 RestartSec=5
 

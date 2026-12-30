@@ -64,7 +64,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 ## Privacy & Security Notes
 
 - `complaint-helpline.service` only logs sequential call numbers, timestamps, chosen paths, clip names, durations, and sanitized registration status. No audio is recorded, no caller numbers/URIs/Call-IDs are logged, and `--verbose` redacts `ctrl_tcp` response bodies.
-- `baresip-helpline.service` suppresses stdout (`StandardOutput=null`); stderr emits periodic bitrate-meter output (verified free of caller URIs in normal operation, though `/var/log/journal` persists stderr across reboots if enabled).
+- `baresip-helpline.service` suppresses both stdout and stderr (`StandardOutput=null`, `StandardError=null`) so `baresip` bitrate-meter output and SIP errors are never persisted to `journald`.
 - `complaint-helpline.service` has no access to `/etc/complaint-helpline` (`InaccessiblePaths=`) and is restricted to localhost IPv4 only (`IPAddressDeny=any`, `IPAddressAllow=localhost`).
 - `baresip`'s `ctrl_tcp` socket (`127.0.0.1:4444`) is unauthenticated; this setup assumes a **single-owner Pi**. On a multi-user host, block non-`helpline` loopback access to port `4444` with `nftables` (e.g. `oifname "lo" tcp dport 4444 meta skuid != "helpline" reject` and the matching `sport 4444` rule).
 
