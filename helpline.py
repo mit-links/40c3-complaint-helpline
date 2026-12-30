@@ -6,15 +6,16 @@ concatenates audio/jingle.wav + audio/welcome.wav with either:
   - reject path:    random clip from audio/reject/
   - voicemail path: audio/prompt-beep.wav + audio/beep.wav + pause + random clip from audio/ack/
 writes the combined PCM WAV atomically for baresip's aufile module, accepts the
-call, and hangs up once playback finishes. During configured quiet hours,
-concurrent callers are placed in a FIFO hold queue with hold-prompt + hold-music
-and promoted via per-call WAVs once the active call closes.
+call, and hangs up once playback finishes. When a second call arrives while
+the line is busy, calls on an optional dedicated hold extension (configured
+via --hold-extension, e.g. as a delayed fallback member of an escalation
+callgroup) are placed in a FIFO hold queue with hold-prompt + hold-music and
+promoted via per-call WAVs once the active call closes.
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, time as dt_time
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -30,7 +31,6 @@ import time
 import wave
 from pathlib import Path
 from typing import Callable, Sequence
-from zoneinfo import ZoneInfo
 
 LOG = logging.getLogger("complaint-helpline")
 
@@ -40,15 +40,21 @@ DEFAULT_OUTPUT_WAV = Path("/run/complaint-helpline/current.wav")
 DEFAULT_HANGUP_GRACE_S = 0.8
 DEFAULT_HANGUP_FALLBACK_S = 3.0
 DEFAULT_PAUSE_SECONDS = 5.0
-DEFAULT_QUIET_START = dt_time(1, 0)
-DEFAULT_QUIET_END = dt_time(10, 0)
-DEFAULT_TIMEZONE = "Europe/Berlin"
 DEFAULT_MAX_HOLD_QUEUE = 3
 DEFAULT_HOLD_LOOPS = 8
 MAX_NETSTRING_BYTES = 1_048_576
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_AOR_USER_RE = re.compile(r"sips?:([^@;>\s]+)", re.IGNORECASE)
+
+
+def extract_aor_user(accountaor: object) -> str:
+    """Extract the user/extension portion from a SIP AOR string."""
+    if not accountaor:
+        return ""
+    match = _AOR_USER_RE.search(str(accountaor))
+    return match.group(1) if match else ""
 
 
 def _sanitize_log_text(value: object, max_len: int = 200) -> str:
@@ -63,43 +69,6 @@ def _normalize_call_id(value: object) -> str:
     if value is None:
         return ""
     return str(value).strip()
-
-
-def parse_hhmm(value: str) -> dt_time:
-    """Parse an HH:MM (24-hour) wall-clock time string."""
-    parts = value.strip().split(":")
-    if (
-        len(parts) != 2
-        or not (parts[0].isascii() and parts[0].isdigit())
-        or not (parts[1].isascii() and parts[1].isdigit())
-    ):
-        raise ValueError(f"Invalid HH:MM time: {value!r}")
-    hour, minute = int(parts[0]), int(parts[1])
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"Out-of-range HH:MM time: {value!r}")
-    return dt_time(hour, minute)
-
-
-def is_quiet_hours(
-    now: datetime | None = None,
-    start: dt_time = DEFAULT_QUIET_START,
-    end: dt_time = DEFAULT_QUIET_END,
-    tz_name: str = DEFAULT_TIMEZONE,
-) -> bool:
-    """Return True if now (in tz_name) falls within [start, end)."""
-    if start == end:
-        return False
-    tz = ZoneInfo(tz_name)
-    if now is None:
-        local_dt = datetime.now(tz)
-    elif now.tzinfo is None:
-        local_dt = now.replace(tzinfo=tz)
-    else:
-        local_dt = now.astimezone(tz)
-    cur = local_dt.time()
-    if start < end:
-        return start <= cur < end
-    return cur >= start or cur < end
 
 
 def _unlink_quietly(path: Path | None) -> None:
@@ -289,18 +258,13 @@ class HelplineController:
         hangup_grace_s: float = DEFAULT_HANGUP_GRACE_S,
         pause_seconds: float = DEFAULT_PAUSE_SECONDS,
         rng: random.Random | None = None,
-        quiet_start: dt_time = DEFAULT_QUIET_START,
-        quiet_end: dt_time = DEFAULT_QUIET_END,
-        timezone: str = DEFAULT_TIMEZONE,
+        hold_extension: str = "",
         max_hold_queue: int = DEFAULT_MAX_HOLD_QUEUE,
         hold_loops: int = DEFAULT_HOLD_LOOPS,
-        clock: Callable[[], datetime] | None = None,
         hangup_fallback_s: float = DEFAULT_HANGUP_FALLBACK_S,
     ) -> None:
         if output_path.name == "hold.wav":
             raise ValueError("output_path must not be named 'hold.wav'")
-        # Validate timezone eagerly at startup instead of waiting for a 2nd caller.
-        self._tz = ZoneInfo(timezone)
         self.audio_dir = audio_dir
         self.output_path = output_path
         self.hold_output_path = self.output_path.with_name("hold.wav")
@@ -309,12 +273,9 @@ class HelplineController:
         self.hangup_grace_s = max(0.0, hangup_grace_s)
         self.hangup_fallback_s = max(0.1, hangup_fallback_s)
         self.rng = rng or random.Random()
-        self.quiet_start = quiet_start
-        self.quiet_end = quiet_end
-        self.timezone = timezone
+        self.hold_extension = hold_extension.strip()
         self.max_hold_queue = max(0, max_hold_queue)
         self.hold_loops = max(1, hold_loops)
-        self.clock = clock
 
         self._lock = threading.Lock()
         self._closed = False
@@ -334,14 +295,10 @@ class HelplineController:
         self._fallback_timer: threading.Timer | None = None
         self._token_seq = 0
 
-    def _is_quiet_now(self) -> bool:
-        now = self.clock() if self.clock is not None else None
-        return is_quiet_hours(
-            now=now,
-            start=self.quiet_start,
-            end=self.quiet_end,
-            tz_name=self.timezone,
-        )
+    def _is_hold_account(self, msg: dict) -> bool:
+        if not self.hold_extension:
+            return True
+        return extract_aor_user(msg.get("accountaor")) == self.hold_extension
 
     def _hold_segments(self) -> list[Path]:
         unit = [
@@ -469,16 +426,14 @@ class HelplineController:
         segments: list[Path | float] = list(self._prefix_segments()) + [primer]
         duration = build_audio_sequence(self.output_path, segments)
         LOG.info(
-            "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs, hold=%s, quiet=%s-%s %s)",
+            "Primed %s (two-path mode: reject=%d, ack=%d, pause=%.1fs, sample=%.2fs, hold=%s, hold_ext=%s)",
             self.output_path,
             len(reject_files),
             len(ack_files),
             self.pause_seconds,
             duration,
             hold_info,
-            self.quiet_start.strftime("%H:%M"),
-            self.quiet_end.strftime("%H:%M"),
-            self.timezone,
+            self.hold_extension or "any",
         )
 
     def handle_message(self, msg: dict) -> None:
@@ -635,10 +590,10 @@ class HelplineController:
                 self._active_call_id is not None or self._pending_promote is not None
             )
             if line_busy:
-                quiet = self._is_quiet_now()
+                is_hold = self._is_hold_account(msg)
                 hold_available = bool(self._hold_segments())
                 if (
-                    quiet
+                    is_hold
                     and hold_available
                     and len(self._hold_queue) < self.max_hold_queue
                 ):
@@ -679,7 +634,7 @@ class HelplineController:
                     )
                     return
 
-                if not quiet:
+                if not is_hold:
                     LOG.info(
                         "Ignoring concurrent incoming call (busy, escalation -> forward timeout)"
                     )
@@ -919,9 +874,7 @@ def run_client(
     output_path: Path,
     hangup_grace_s: float,
     pause_seconds: float = DEFAULT_PAUSE_SECONDS,
-    quiet_start: dt_time = DEFAULT_QUIET_START,
-    quiet_end: dt_time = DEFAULT_QUIET_END,
-    timezone: str = DEFAULT_TIMEZONE,
+    hold_extension: str = "",
     max_hold_queue: int = DEFAULT_MAX_HOLD_QUEUE,
     hold_loops: int = DEFAULT_HOLD_LOOPS,
 ) -> int:
@@ -959,9 +912,7 @@ def run_client(
             send_command=send_command,
             hangup_grace_s=hangup_grace_s,
             pause_seconds=pause_seconds,
-            quiet_start=quiet_start,
-            quiet_end=quiet_end,
-            timezone=timezone,
+            hold_extension=hold_extension,
             max_hold_queue=max_hold_queue,
             hold_loops=hold_loops,
         )
@@ -1054,27 +1005,15 @@ def parse_args() -> argparse.Namespace:
         help="Extra seconds after WAV duration before hanging up",
     )
     parser.add_argument(
-        "--quiet-start",
-        type=parse_hhmm,
-        default=DEFAULT_QUIET_START,
-        help="Start of quiet hours hold queue (HH:MM, default 01:00)",
-    )
-    parser.add_argument(
-        "--quiet-end",
-        type=parse_hhmm,
-        default=DEFAULT_QUIET_END,
-        help="End of quiet hours hold queue (HH:MM, default 10:00)",
-    )
-    parser.add_argument(
-        "--timezone",
-        default=DEFAULT_TIMEZONE,
-        help="IANA timezone for quiet hours (default Europe/Berlin)",
+        "--hold-extension",
+        default="",
+        help="Optional dedicated SIP extension for Tier-3 hold queue calls (e.g. callgroup fallback); empty holds concurrent calls on any extension",
     )
     parser.add_argument(
         "--max-hold-queue",
         type=int,
         default=DEFAULT_MAX_HOLD_QUEUE,
-        help="Maximum concurrent held callers during quiet hours (default 3)",
+        help="Maximum concurrent held callers (default 3)",
     )
     parser.add_argument(
         "--hold-loops",
@@ -1089,10 +1028,7 @@ def parse_args() -> argparse.Namespace:
         help="Optional append-only rotating log file path",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
-    args = parser.parse_args()
-    # Validate timezone immediately so bad CLI flags fail before entering run_client.
-    ZoneInfo(args.timezone)
-    return args
+    return parser.parse_args()
 
 
 def configure_logging(log_file: Path | None = None, verbose: bool = False) -> None:
@@ -1127,9 +1063,7 @@ def main() -> int:
         output_path=args.output_wav,
         hangup_grace_s=args.hangup_grace,
         pause_seconds=args.pause_seconds,
-        quiet_start=args.quiet_start,
-        quiet_end=args.quiet_end,
-        timezone=args.timezone,
+        hold_extension=args.hold_extension,
         max_hold_queue=args.max_hold_queue,
         hold_loops=args.hold_loops,
     )

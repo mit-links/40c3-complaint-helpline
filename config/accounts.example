@@ -2,3 +2,5 @@
 # Replace CHANGE_ME_EXTENSION (twice) and CHANGE_ME_GURU3_PASSWORD on one single line.
 # IPv6 (recommended on Congress networks):
 <sip:CHANGE_ME_EXTENSION@voip6.eventphone.de;transport=udp>;auth_user=CHANGE_ME_EXTENSION;auth_pass=CHANGE_ME_GURU3_PASSWORD;regint=60;answermode=manual;audio_codecs=PCMA/8000/1,PCMU/8000/1
+# Optional 2nd account for Tier-3 hold queue (add to escalation callgroup with delay, Call Waiting ON, No forward):
+# <sip:CHANGE_ME_HOLD_EXTENSION@voip6.eventphone.de;transport=udp>;auth_user=CHANGE_ME_HOLD_EXTENSION;auth_pass=CHANGE_ME_HOLD_PASSWORD;regint=60;answermode=manual;audio_codecs=PCMA/8000/1,PCMU/8000/1

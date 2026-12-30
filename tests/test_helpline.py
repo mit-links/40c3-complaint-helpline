@@ -1,4 +1,3 @@
-from datetime import datetime, time as dt_time, timezone
 import logging
 import random
 import tempfile
@@ -14,8 +13,7 @@ from helpline import (
     choose_response,
     configure_logging,
     encode_netstring,
-    is_quiet_hours,
-    parse_hhmm,
+    extract_aor_user,
 )
 
 
@@ -74,12 +72,13 @@ class HelplineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dec.feed(f"{MAX_NETSTRING_BYTES + 1}:".encode("ascii"))
 
-    def test_parse_hhmm_rejects_unicode_digits(self) -> None:
-        self.assertEqual(parse_hhmm("01:30"), dt_time(1, 30))
-        with self.assertRaises(ValueError):
-            parse_hhmm("0²:00")
-        with self.assertRaises(ValueError):
-            parse_hhmm("24:00")
+    def test_extract_aor_user(self) -> None:
+        self.assertEqual(
+            extract_aor_user("sip:94163@voip6.eventphone.de;transport=udp"), "94163"
+        )
+        self.assertEqual(extract_aor_user("<sips:55555@example.org>"), "55555")
+        self.assertEqual(extract_aor_user(""), "")
+        self.assertEqual(extract_aor_user(None), "")
 
     def test_choose_response_avoids_immediate_repeat(self) -> None:
         files = [Path("a.wav"), Path("b.wav")]
@@ -130,13 +129,23 @@ class HelplineTests(unittest.TestCase):
                 send_command=lambda cmd, params, token: sent.append((cmd, params)),
                 hangup_grace_s=0.5,
                 rng=random.Random(1),
-                clock=lambda: datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc),
+                hold_extension="99999",
             )
             ctrl.handle_message(
-                {"event": "true", "type": "CALL_INCOMING", "id": "call-1"}
+                {
+                    "event": "true",
+                    "type": "CALL_INCOMING",
+                    "id": "call-1",
+                    "accountaor": "sip:94163@voip6.eventphone.de",
+                }
             )
             ctrl.handle_message(
-                {"event": "true", "type": "CALL_INCOMING", "id": "call-2"}
+                {
+                    "event": "true",
+                    "type": "CALL_INCOMING",
+                    "id": "call-2",
+                    "accountaor": "sip:94163@voip6.eventphone.de",
+                }
             )
             # Empty/None call id must never trigger bare hangup ""
             ctrl.handle_message(
@@ -144,8 +153,8 @@ class HelplineTests(unittest.TestCase):
             )
             ctrl.handle_message({"event": "true", "type": "CALL_INCOMING", "id": ""})
             ctrl.shutdown()
-            # During escalation hours, call-2 is left unanswered so GURU3's
-            # Active time-based forward routes it to the escalation call group.
+            # Concurrent call on primary extension is left unanswered so EventPhone
+            # forwards it to the escalation call group.
             self.assertEqual(
                 sent,
                 [("accept", "call-1"), ("hangup", "call-1")],
@@ -319,28 +328,7 @@ class HelplineTests(unittest.TestCase):
             self.assertNotIn("\nCall #99 fake", content)
             self.assertNotIn("\x1b[31m", content)
 
-    def test_is_quiet_hours_and_timezone(self) -> None:
-        self.assertFalse(
-            is_quiet_hours(datetime(2026, 12, 29, 23, 59, tzinfo=timezone.utc))
-        )  # 00:59 CET
-        self.assertTrue(
-            is_quiet_hours(datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc))
-        )  # 01:00 CET
-        self.assertTrue(
-            is_quiet_hours(datetime(2026, 12, 30, 8, 59, tzinfo=timezone.utc))
-        )  # 09:59 CET
-        self.assertFalse(
-            is_quiet_hours(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc))
-        )  # 10:00 CET
-        self.assertTrue(
-            is_quiet_hours(
-                datetime(2026, 12, 30, 23, 30, tzinfo=timezone.utc),
-                start=dt_time(22, 0),
-                end=dt_time(2, 0),
-            )
-        )
-
-    def test_quiet_hours_hold_queue_per_call_wav_and_response_handshake(self) -> None:
+    def test_three_tier_hold_extension_and_response_handshake(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             audio = make_two_path_audio(root)
@@ -354,17 +342,34 @@ class HelplineTests(unittest.TestCase):
                 send_command=lambda cmd, params, token: sent.append((cmd, params, token)),
                 hangup_grace_s=0.5,
                 rng=random.Random(2),
+                hold_extension="99999",
                 max_hold_queue=2,
                 hold_loops=2,
-                clock=lambda: datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc),
             )
             ctrl.prime_audio()
             self.assertAlmostEqual(wav_duration(ctrl.hold_output_path), 1.6, places=2)
 
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c2"})
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c3"})
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c4"})
+            primary = "sip:94163@voip6.eventphone.de;transport=udp"
+            hold_aor = "sip:99999@voip6.eventphone.de;transport=udp"
+
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c1", "accountaor": primary}
+            )
+            # 2nd call on primary extension is left unanswered for escalation callgroup
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c-esc", "accountaor": primary}
+            )
+            # Calls on hold extension while busy go into the hold queue
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c2", "accountaor": hold_aor}
+            )
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c3", "accountaor": hold_aor}
+            )
+            # Queue full (max_hold_queue=2) -> reject with 486
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c4", "accountaor": hold_aor}
+            )
 
             self.assertEqual(
                 [(c, p) for c, p, _ in sent],
@@ -406,6 +411,14 @@ class HelplineTests(unittest.TestCase):
             # Closing c3 cleans up call-3.wav
             ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c3"})
             self.assertFalse(call3_wav.exists())
+
+            # Call arriving on hold extension when idle gets normal helpline immediately
+            sent.clear()
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c5", "accountaor": hold_aor}
+            )
+            self.assertEqual([(c, p) for c, p, _ in sent], [("accept", "c5")])
+            self.assertEqual(ctrl._hold_queue, [])
             ctrl.shutdown()
 
     def test_failed_callfind_skips_dead_held_caller_and_promotes_next(self) -> None:
@@ -422,14 +435,22 @@ class HelplineTests(unittest.TestCase):
                 send_command=lambda cmd, params, token: sent.append((cmd, params, token)),
                 hangup_grace_s=0.5,
                 rng=random.Random(2),
+                hold_extension="99999",
                 max_hold_queue=3,
                 hold_loops=2,
-                clock=lambda: datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc),
             )
             ctrl.prime_audio()
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c2"})
-            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c3"})
+            primary = "sip:94163@voip6.eventphone.de"
+            hold_aor = "sip:99999@voip6.eventphone.de"
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c1", "accountaor": primary}
+            )
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c2", "accountaor": hold_aor}
+            )
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c3", "accountaor": hold_aor}
+            )
 
             sent.clear()
             ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c1"})

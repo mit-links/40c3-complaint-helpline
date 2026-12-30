@@ -9,9 +9,10 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 - **Instant rejection (`path=reject`):** random clip from `audio/reject/` (e.g. `no-operator-available`, `mailbox-full`, `infinite-queue`, ...).
 - **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (e.g. `sorry-to-hear-that`, `duly-noted`, `routed-to-dev-null`, ...).
 
-**Concurrent callers** (configured explicitly via `--quiet-start`, `--quiet-end`, `--timezone`, and `--max-hold-queue` in `systemd/complaint-helpline.service`):
-- **10:00–01:00 (`Europe/Berlin`):** a 2nd concurrent call is left unanswered so EventPhone's **Active** time-based forward (e.g. `2 s` timeout) routes it to the escalation call group.
-- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered immediately (before the forward timeout) into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow via per-call WAVs on `tmpfs` (`/run/complaint-helpline/`) as the active call finishes. Any overflow beyond the queue limit is rejected with `486 Rejected`. *(In GURU3, enable **Activate call waiting** and use **Forward mode: Active** with e.g. `2 s` delay — **Forward on busy** suppresses call waiting at the switch.)*
+**Concurrent callers — optional 3-tier system** (via `--hold-extension` and `--max-hold-queue`):
+1. **Tier 1 (primary extension):** If idle, the Pi answers immediately and plays the normal helpline.
+2. **Tier 2 (escalation call group):** If busy, EventPhone forwards to your escalation call group (in GURU3, enable **Activate call waiting** and use **Forward mode: Active** with e.g. `2 s` delay — or **Forward on busy** if using a separate Tier-3 hold extension).
+3. **Tier 3 (optional 2nd hold extension on the Pi):** Add a second SIP account to `/etc/complaint-helpline/accounts` (with **Call Waiting ON** and **No forward**), invite it into the escalation call group with a ring delay (e.g. `5 s`), and pass `--hold-extension <ext>` via a local systemd drop-in (`/etc/systemd/system/complaint-helpline.service.d/hold-extension.conf`). When the primary call is still active, callers landing on the hold extension hear `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat (up to `--max-hold-queue`, default `3`), then switch automatically into the normal helpline via per-call WAVs on `tmpfs` (`/run/complaint-helpline/`) once the active call ends. If the line is already idle when Tier 3 answers, it plays the normal helpline immediately. Overflow beyond the queue limit is rejected with `486 Rejected`.
 
 ## Logs & Stats
 
@@ -158,7 +159,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 │   ├── welcome.wav                # "Welcome to the complaint helpline."
 │   ├── prompt-beep.wav            # "Please state your complaint after the beep."
 │   ├── beep.wav                   # 1000 Hz voicemail beep
-│   ├── hold-prompt.wav            # Quiet-hours hold announcement
+│   ├── hold-prompt.wav            # Tier-3 hold announcement
 │   ├── hold-music.wav             # 10s elevator music loop for hold queue
 │   ├── reject/                    # 7 instant-rejection WAV clips (randomly picked)
 │   └── ack/                       # 5 post-beep WAV clips (randomly picked)
