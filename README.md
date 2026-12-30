@@ -33,6 +33,13 @@ python3 /opt/40c3-complaint-helpline/scripts/stats.py --json
 scp -6 '<user>@[<pi-ipv6>]:/var/log/complaint-helpline/helpline.log*' .
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --log-tz UTC helpline.log*
 
+# Live private web dashboard over an SSH tunnel (binds strictly to 127.0.0.1, no open ports):
+ssh -6 -t -L 8080:127.0.0.1:8080 '<user>@<pi-ipv6>' 'python3 /opt/40c3-complaint-helpline/scripts/dashboard.py'
+# Then open http://localhost:8080 in your browser (Ctrl-C stops the server cleanly).
+
+# Export a standalone static HTML snapshot from downloaded logs:
+python3 /opt/40c3-complaint-helpline/scripts/dashboard.py --log-tz UTC --output dashboard.html helpline.log*
+
 # Service status and journal logs:
 sudo systemctl status baresip-helpline.service complaint-helpline.service
 journalctl -u complaint-helpline -n 50 --no-pager
@@ -176,6 +183,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 │   └── accounts.example           # EventPhone SIP account template (no secrets)
 ├── scripts/
 │   ├── convert_audio.sh           # Convert audio -> 16-bit 8 kHz mono PCM WAV
+│   ├── dashboard.py               # Localhost-only web dashboard & static HTML exporter
 │   ├── generate_beep.py           # Synthesize the 1000 Hz voicemail beep (audio/beep.wav)
 │   ├── generate_hold_music.py     # Synthesize 10s elevator music loop (audio/hold-music.wav)
 │   ├── generate_jingle.py         # Synthesize the 5s intro jingle (audio/jingle.wav)
@@ -193,6 +201,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 │   ├── reject/                    # 7 instant-rejection WAV clips (randomly picked)
 │   └── ack/                       # 5 post-beep WAV clips (randomly picked)
 └── tests/
+    ├── test_dashboard.py
     ├── test_helpline.py
     └── test_stats.py
 ```

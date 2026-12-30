@@ -64,6 +64,15 @@ class StatsTests(unittest.TestCase):
                 },
             )
             self.assertEqual(
+                result["clip_paths"],
+                {
+                    "01-no-operator-available.wav": "reject",
+                    "01-sorry-to-hear-that.wav": "voicemail",
+                    "02-duly-noted.wav": "voicemail",
+                    "03-angel-shift.wav": "legacy",
+                },
+            )
+            self.assertEqual(
                 result["by_day"],
                 {"2026-12-28": 3, "2026-12-29": 1},
             )

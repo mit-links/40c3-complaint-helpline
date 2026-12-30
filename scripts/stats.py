@@ -269,6 +269,7 @@ def parse_logs(
     last_call: str | None = None
     by_path: Counter[str] = Counter()
     by_clip: Counter[str] = Counter()
+    clip_paths: dict[str, str] = {}
     by_day: Counter[str] = Counter()
     by_hour: Counter[str] = Counter()
 
@@ -338,6 +339,7 @@ def parse_logs(
                             hold_immediate += 1
                         by_path[call_path] += 1
                         by_clip[clip] += 1
+                        clip_paths[clip] = call_path
                         by_day[dst_str[:10]] += 1
                         by_hour[f"{dst_str[:13]}:00"] += 1
                         if first_call is None or dst_str < first_call:
@@ -392,6 +394,7 @@ def parse_logs(
                         hold_wait_seconds.append(float(m_promoted.group("waited")))
                         by_path[m_promoted.group("path")] += 1
                         by_clip[m_promoted.group("clip")] += 1
+                        clip_paths[m_promoted.group("clip")] = m_promoted.group("path")
                     pending_call = {
                         "seq": seq,
                         "expected_dur": float(m_promoted.group("dur")),
@@ -494,6 +497,7 @@ def parse_logs(
         "last_call": last_call,
         "by_path": _sorted_counts(by_path),
         "by_clip": _sorted_counts(by_clip),
+        "clip_paths": dict(sorted(clip_paths.items())),
         "by_day": dict(sorted(by_day.items())),
         "by_hour": dict(sorted(by_hour.items())),
         "last_24h": dict(last_24h_buckets),
