@@ -27,12 +27,14 @@ LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3}\s+\w+\s+complaint-helpline:\s+(?P<msg>.*)$"
 )
 TWO_PATH_CALL_RE = re.compile(
-    r"^Call #(?P<seq>\d+) received -> playing path=(?P<path>\S+) clip=(?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
+    r"^Call #(?P<seq>\d+) received(?: \((?P<via>via=hold)\))? -> playing path=(?P<path>\S+) clip=(?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
 )
 LEGACY_CALL_RE = re.compile(
     r"^Call #(?P<seq>\d+) received -> playing (?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
 )
-BUSY_RE = re.compile(r"^(?:Ignoring|Rejecting) concurrent incoming call \(busy.*\)$")
+BUSY_RE = re.compile(
+    r"^(?:Ignoring|Rejecting) concurrent incoming call \(busy(?:,\s*(?P<reason>[^)]+))?\)$"
+)
 HOLD_RE = re.compile(
     r"^Call #(?P<seq>\d+) received -> placed on hold \(queue=(?P<queue>\d+)\)$"
 )
@@ -251,8 +253,15 @@ def parse_logs(
 
     total_calls = 0
     busy_calls = 0
+    busy_escalation = 0
+    hold_queue_full = 0
+    busy_other = 0
     held_calls = 0
+    hold_immediate = 0
+    hold_promoted = 0
     hold_abandoned = 0
+    max_hold_queue = 0
+    hold_wait_seconds: list[float] = []
     completed_calls = 0
     early_hangups = 0
     listen_durations: list[float] = []
@@ -308,6 +317,7 @@ def parse_logs(
                     call_path = m_call.group("path")
                     clip = m_call.group("clip")
                     expected_dur = float(m_call.group("dur"))
+                    via_hold = m_call.group("via") == "via=hold"
                 else:
                     m_legacy = LEGACY_CALL_RE.match(msg)
                     if m_legacy:
@@ -316,12 +326,16 @@ def parse_logs(
                         call_path = "legacy"
                         clip = m_legacy.group("clip")
                         expected_dur = float(m_legacy.group("dur"))
+                        via_hold = False
                     else:
                         seq = None
+                        via_hold = False
 
                 if seq is not None:
                     if in_window:
                         total_calls += 1
+                        if via_hold:
+                            hold_immediate += 1
                         by_path[call_path] += 1
                         by_clip[clip] += 1
                         by_day[dst_str[:10]] += 1
@@ -338,9 +352,17 @@ def parse_logs(
                     }
                     continue
 
-                if BUSY_RE.match(msg):
+                m_busy = BUSY_RE.match(msg)
+                if m_busy:
                     if in_window:
                         busy_calls += 1
+                        reason = m_busy.group("reason") or ""
+                        if reason.startswith("escalation"):
+                            busy_escalation += 1
+                        elif reason == "hold-queue-full":
+                            hold_queue_full += 1
+                        else:
+                            busy_other += 1
                     continue
 
                 m_hold = HOLD_RE.match(msg)
@@ -349,6 +371,7 @@ def parse_logs(
                     if in_window:
                         total_calls += 1
                         held_calls += 1
+                        max_hold_queue = max(max_hold_queue, int(m_hold.group("queue")))
                         by_day[dst_str[:10]] += 1
                         by_hour[f"{dst_str[:13]}:00"] += 1
                         if first_call is None or dst_str < first_call:
@@ -365,6 +388,8 @@ def parse_logs(
                     included = seq in tracked_held_seqs
                     tracked_held_seqs.discard(seq)
                     if included:
+                        hold_promoted += 1
+                        hold_wait_seconds.append(float(m_promoted.group("waited")))
                         by_path[m_promoted.group("path")] += 1
                         by_clip[m_promoted.group("clip")] += 1
                     pending_call = {
@@ -382,6 +407,7 @@ def parse_logs(
                         tracked_held_seqs.discard(seq)
                         hold_abandoned += 1
                         early_hangups += 1
+                        hold_wait_seconds.append(float(m_hold_left.group("waited")))
                     continue
 
                 m_timer = TIMER_FINISHED_RE.match(msg)
@@ -416,6 +442,24 @@ def parse_logs(
         if listen_durations
         else None
     )
+    avg_hold_wait = (
+        round(sum(hold_wait_seconds) / len(hold_wait_seconds), 2)
+        if hold_wait_seconds
+        else None
+    )
+    max_hold_wait = (
+        round(max(hold_wait_seconds), 2) if hold_wait_seconds else None
+    )
+    hold_extension_calls = held_calls + hold_immediate + hold_queue_full
+    simultaneous_events = held_calls + busy_calls
+    if max_hold_queue > 0:
+        peak_concurrent = 1 + max_hold_queue
+    elif busy_calls > 0:
+        peak_concurrent = 2
+    elif total_calls > 0:
+        peak_concurrent = 1
+    else:
+        peak_concurrent = 0
 
     last_24h_buckets = build_last_24h_buckets(dict(by_hour), now=ref_now)
     projected_current = project_current_hour(
@@ -430,8 +474,19 @@ def parse_logs(
         "tz_abbr": tz_abbr,
         "total_calls": total_calls,
         "busy_calls": busy_calls,
+        "busy_escalation": busy_escalation,
+        "busy_other": busy_other,
         "held_calls": held_calls,
+        "hold_immediate": hold_immediate,
+        "hold_queue_full": hold_queue_full,
+        "hold_extension_calls": hold_extension_calls,
+        "hold_promoted": hold_promoted,
         "hold_abandoned": hold_abandoned,
+        "simultaneous_events": simultaneous_events,
+        "max_hold_queue": max_hold_queue,
+        "peak_concurrent": peak_concurrent,
+        "avg_hold_wait_seconds": avg_hold_wait,
+        "max_hold_wait_seconds": max_hold_wait,
         "completed_calls": completed_calls,
         "early_hangups": early_hangups,
         "avg_listen_seconds": avg_listen,
@@ -486,6 +541,53 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
     avg = stats["avg_listen_seconds"]
     if avg is not None:
         lines.append(f"Avg listen time: {avg:.2f}s")
+
+    hold_ext = stats.get("hold_extension_calls", 0)
+    if busy > 0 or hold_ext > 0:
+        lines.append("")
+        lines.append("Concurrency & Hold (Pi-observed):")
+        sim_parts: list[str] = []
+        if held:
+            sim_parts.append(f"held: {held}")
+        busy_esc = stats.get("busy_escalation", 0)
+        if busy_esc:
+            sim_parts.append(f"escalated: {busy_esc}")
+        hold_qf = stats.get("hold_queue_full", 0)
+        if hold_qf:
+            sim_parts.append(f"queue-full: {hold_qf}")
+        busy_other = stats.get("busy_other", 0)
+        if busy_other:
+            sim_parts.append(f"other: {busy_other}")
+        sim_total = stats.get("simultaneous_events", held + busy)
+        if sim_parts:
+            lines.append(f"  Simultaneous:    {sim_total} ({', '.join(sim_parts)})")
+        else:
+            lines.append(f"  Simultaneous:    {sim_total}")
+        if hold_ext > 0:
+            hold_imm = stats.get("hold_immediate", 0)
+            hold_detail = f"held: {held}, immediate: {hold_imm}"
+            if hold_qf:
+                hold_detail += f", queue-full: {hold_qf}"
+            lines.append(f"  Hold extension:  {hold_ext} ({hold_detail})")
+            if held > 0:
+                promoted = stats.get("hold_promoted", 0)
+                outcomes = f"{promoted} promoted | {hold_left} left hold"
+                avg_wait = stats.get("avg_hold_wait_seconds")
+                max_wait = stats.get("max_hold_wait_seconds")
+                if avg_wait is not None and max_wait is not None:
+                    outcomes += f" | avg wait: {avg_wait:.2f}s (max {max_wait:.2f}s)"
+                lines.append(f"  Hold outcomes:   {outcomes}")
+        max_q = stats.get("max_hold_queue", 0)
+        peak = stats.get("peak_concurrent", 0)
+        if max_q > 0:
+            lines.append(
+                f"  Peak concurrent: {peak} (1 active + max hold queue {max_q})"
+            )
+        elif peak > 0:
+            lines.append(f"  Peak concurrent: {peak} (busy call while active)")
+        lines.append(
+            "  Note: direct PBX busy-forwards to escalation are not visible to the Pi."
+        )
 
     lines.append("")
     lines.append("By path:")

@@ -18,7 +18,7 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 
 Logs are written to `/var/log/complaint-helpline/helpline.log` (readable without `sudo`, rotated at 5 MB × 3 backups: `.1`..`.3`). Ephemeral playback WAVs live in `tmpfs` (`/run/complaint-helpline/`) to avoid SD-card wear and are read-only to `baresip`.
 
-`scripts/stats.py` prints total/busy/held counts, path and clip breakdowns, daily totals, and a 24-hour ASCII hourly histogram with an extrapolated ongoing-hour projection (`:` / `(~N)`). Timestamps are converted from the host's local timezone and displayed in `Europe/Berlin` by default (override with `--tz`).
+`scripts/stats.py` prints total/busy/held counts, Pi-observed concurrency and hold-extension breakdowns (held/immediate/queue-full, wait times, peak concurrency), path and clip breakdowns, daily totals, and a 24-hour ASCII hourly histogram with an extrapolated ongoing-hour projection (`:` / `(~N)`). Timestamps are converted from the host's local timezone and displayed in `Europe/Berlin` by default (override with `--tz`).
 
 ```bash
 # Follow live logs (across rotations):

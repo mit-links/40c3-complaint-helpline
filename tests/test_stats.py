@@ -309,6 +309,81 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(after["completed_calls"], 0)
             self.assertEqual(after["early_hangups"], 0)
             self.assertIsNone(after["avg_listen_seconds"])
+            self.assertEqual(after["hold_promoted"], 0)
+            self.assertIsNone(after["avg_hold_wait_seconds"])
+            self.assertIsNone(after["max_hold_wait_seconds"])
+
+    def test_concurrency_and_hold_extension_breakdown(self) -> None:
+        mixed_log = """\
+2026-12-30 10:00:00,000 INFO complaint-helpline: Call #1 received -> playing path=reject clip=01-no-operator-available.wav (10.00s)
+2026-12-30 10:00:02,000 INFO complaint-helpline: Call #2 received -> placed on hold (queue=1)
+2026-12-30 10:00:03,000 INFO complaint-helpline: Call #3 received -> placed on hold (queue=2)
+2026-12-30 10:00:04,000 INFO complaint-helpline: Ignoring concurrent incoming call (busy, escalation -> forward timeout)
+2026-12-30 10:00:05,000 INFO complaint-helpline: Rejecting concurrent incoming call (busy, hold-queue-full)
+2026-12-30 10:00:06,000 INFO complaint-helpline: Ignoring concurrent incoming call (busy)
+2026-12-30 10:00:07,000 INFO complaint-helpline: Call #2 left hold queue (waited=5.00s)
+2026-12-30 10:00:10,000 INFO complaint-helpline: Call #1 ended (clip=01-no-operator-available.wav elapsed=10.00s)
+2026-12-30 10:00:10,020 INFO complaint-helpline: Call #3 promoted from hold (waited=7.02s) -> playing path=voicemail clip=02-duly-noted.wav (22.00s)
+2026-12-30 10:00:32,020 INFO complaint-helpline: Call #3 ended (clip=02-duly-noted.wav elapsed=22.00s)
+2026-12-30 10:01:00,000 INFO complaint-helpline: Call #4 received (via=hold) -> playing path=reject clip=02-mailbox-full.wav (12.00s)
+2026-12-30 10:01:12,000 INFO complaint-helpline: Call #4 ended (clip=02-mailbox-full.wav elapsed=12.00s)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(mixed_log, encoding="utf-8")
+            now = datetime(2026, 12, 30, 10, 30, 0)
+            result = stats.parse_logs([log], now=now)
+            self.assertEqual(result["total_calls"], 4)
+            self.assertEqual(result["busy_calls"], 3)
+            self.assertEqual(result["busy_escalation"], 1)
+            self.assertEqual(result["hold_queue_full"], 1)
+            self.assertEqual(result["busy_other"], 1)
+            self.assertEqual(result["held_calls"], 2)
+            self.assertEqual(result["hold_immediate"], 1)
+            self.assertEqual(result["hold_extension_calls"], 4)
+            self.assertEqual(result["hold_promoted"], 1)
+            self.assertEqual(result["hold_abandoned"], 1)
+            self.assertEqual(result["simultaneous_events"], 5)
+            self.assertEqual(result["max_hold_queue"], 2)
+            self.assertEqual(result["peak_concurrent"], 3)
+            self.assertAlmostEqual(result["avg_hold_wait_seconds"], 6.01, places=2)
+            self.assertAlmostEqual(result["max_hold_wait_seconds"], 7.02, places=2)
+            self.assertEqual(result["by_path"], {"reject": 2, "voicemail": 1})
+            self.assertEqual(result["by_clip"]["02-mailbox-full.wav"], 1)
+
+            rendered = stats.format_stats(result, now=now)
+            self.assertIn("Concurrency & Hold (Pi-observed):", rendered)
+            self.assertIn(
+                "Simultaneous:    5 (held: 2, escalated: 1, queue-full: 1, other: 1)",
+                rendered,
+            )
+            self.assertIn(
+                "Hold extension:  4 (held: 2, immediate: 1, queue-full: 1)",
+                rendered,
+            )
+            self.assertIn(
+                "Hold outcomes:   1 promoted | 1 left hold | avg wait: 6.01s (max 7.02s)",
+                rendered,
+            )
+            self.assertIn(
+                "Peak concurrent: 3 (1 active + max hold queue 2)", rendered
+            )
+            self.assertIn(
+                "Note: direct PBX busy-forwards to escalation are not visible to the Pi.",
+                rendered,
+            )
+
+        # No busy/hold events -> section omitted
+        quiet_log = (
+            "2026-12-30 10:00:00,000 INFO complaint-helpline: "
+            "Call #1 received -> playing path=reject clip=01-no-operator-available.wav (10.00s)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "quiet.log"
+            log.write_text(quiet_log, encoding="utf-8")
+            result = stats.parse_logs([log], now=datetime(2026, 12, 30, 10, 30, 0))
+            self.assertEqual(result["peak_concurrent"], 1)
+            self.assertNotIn("Concurrency & Hold", stats.format_stats(result))
 
     def test_timezone_conversion_utc_to_berlin(self) -> None:
         utc_log = """\

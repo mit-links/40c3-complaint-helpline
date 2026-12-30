@@ -667,13 +667,23 @@ class HelplineController:
             self._track_inflight_locked(accept_token, "accept", call_id, next_seq)
 
             wait_s = max(0.5, duration + self.hangup_grace_s)
-            LOG.info(
-                "Call #%d received -> playing path=%s clip=%s (%.2fs)",
-                next_seq,
-                chosen_path,
-                clip.name,
-                duration,
-            )
+            via_hold = bool(self.hold_extension and self._is_hold_account(msg))
+            if via_hold:
+                LOG.info(
+                    "Call #%d received (via=hold) -> playing path=%s clip=%s (%.2fs)",
+                    next_seq,
+                    chosen_path,
+                    clip.name,
+                    duration,
+                )
+            else:
+                LOG.info(
+                    "Call #%d received -> playing path=%s clip=%s (%.2fs)",
+                    next_seq,
+                    chosen_path,
+                    clip.name,
+                    duration,
+                )
             timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, next_seq))
             timer.daemon = True
             self._hangup_timer = timer

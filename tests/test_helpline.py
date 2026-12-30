@@ -431,11 +431,24 @@ class HelplineTests(unittest.TestCase):
 
             # Call arriving on hold extension when idle gets normal helpline immediately
             sent.clear()
-            ctrl.handle_message(
-                {"event": True, "type": "CALL_INCOMING", "id": "c6", "accountaor": hold_aor}
-            )
+            with self.assertLogs("complaint-helpline", level="INFO") as cm:
+                ctrl.handle_message(
+                    {"event": True, "type": "CALL_INCOMING", "id": "c6", "accountaor": hold_aor}
+                )
             self.assertEqual([(c, p) for c, p, _ in sent], [("accept", "c6")])
             self.assertEqual(ctrl._hold_queue, [])
+            joined = "\n".join(cm.output)
+            self.assertIn("received (via=hold) -> playing", joined)
+            self.assertNotIn("99999", joined)
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c6"})
+
+            # Call arriving on primary extension logs without (via=hold)
+            with self.assertLogs("complaint-helpline", level="INFO") as cm_pri:
+                ctrl.handle_message(
+                    {"event": True, "type": "CALL_INCOMING", "id": "c7", "accountaor": primary}
+                )
+            self.assertNotIn("via=hold", "\n".join(cm_pri.output))
+            self.assertIn("received -> playing", "\n".join(cm_pri.output))
             ctrl.shutdown()
 
     def test_failed_callfind_skips_dead_held_caller_and_promotes_next(self) -> None:
