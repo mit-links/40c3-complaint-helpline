@@ -679,11 +679,13 @@ class HelplineController:
                     )
                     return
 
-                reason = (
-                    "escalation"
-                    if not quiet
-                    else ("hold-queue-full" if hold_available else "no-hold-audio")
-                )
+                if not quiet:
+                    LOG.info(
+                        "Ignoring concurrent incoming call (busy, escalation -> forward timeout)"
+                    )
+                    return
+
+                reason = "hold-queue-full" if hold_available else "no-hold-audio"
                 LOG.info("Rejecting concurrent incoming call (busy, %s)", reason)
                 try:
                     self.send_command("hangup", call_id, self._next_token("busy"))

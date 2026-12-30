@@ -144,9 +144,11 @@ class HelplineTests(unittest.TestCase):
             )
             ctrl.handle_message({"event": "true", "type": "CALL_INCOMING", "id": ""})
             ctrl.shutdown()
+            # During escalation hours, call-2 is left unanswered so GURU3's
+            # Active time-based forward routes it to the escalation call group.
             self.assertEqual(
                 sent,
-                [("accept", "call-1"), ("hangup", "call-2"), ("hangup", "call-1")],
+                [("accept", "call-1"), ("hangup", "call-1")],
             )
 
     def test_hangup_timer_waits_for_call_closed_and_handles_oserror(self) -> None:

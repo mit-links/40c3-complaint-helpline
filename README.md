@@ -10,8 +10,8 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 - **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (e.g. `sorry-to-hear-that`, `duly-noted`, `routed-to-dev-null`, ...).
 
 **Concurrent callers** (configured explicitly via `--quiet-start`, `--quiet-end`, `--timezone`, and `--max-hold-queue` in `systemd/complaint-helpline.service`):
-- **10:00–01:00 (`Europe/Berlin`):** a 2nd concurrent call is rejected with `486 Rejected` so EventPhone forwards it to the configured busy target (e.g. an escalation call group).
-- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow via per-call WAVs on `tmpfs` (`/run/complaint-helpline/`) as the active call finishes. *(EventPhone must deliver concurrent `INVITE`s to the extension for the local hold queue to trigger.)*
+- **10:00–01:00 (`Europe/Berlin`):** a 2nd concurrent call is left unanswered so EventPhone's **Active** time-based forward (e.g. `2 s` timeout) routes it to the escalation call group.
+- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered immediately (before the forward timeout) into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow via per-call WAVs on `tmpfs` (`/run/complaint-helpline/`) as the active call finishes. Any overflow beyond the queue limit is rejected with `486 Rejected`. *(In GURU3, enable **Activate call waiting** and use **Forward mode: Active** with e.g. `2 s` delay — **Forward on busy** suppresses call waiting at the switch.)*
 
 ## Logs & Stats
 
