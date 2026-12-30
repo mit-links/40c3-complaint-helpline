@@ -34,8 +34,8 @@ scp -6 '<user>@[<pi-ipv6>]:/var/log/complaint-helpline/helpline.log*' .
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --log-tz UTC helpline.log*
 
 # Live private web dashboard over an SSH tunnel (binds strictly to 127.0.0.1, no open ports):
-ssh -6 -t -L 8080:127.0.0.1:8080 '<user>@<pi-ipv6>' 'python3 /opt/40c3-complaint-helpline/scripts/dashboard.py'
-# Then open http://localhost:8080 in your browser (Ctrl-C stops the server cleanly).
+ssh -6 -t -L 127.0.0.1:8080:127.0.0.1:8080 '<user>@<pi-ipv6>' 'python3 /opt/40c3-complaint-helpline/scripts/dashboard.py'
+# Then open http://127.0.0.1:8080 in your browser (Ctrl-C stops the server cleanly).
 
 # Export a standalone static HTML snapshot from downloaded logs:
 python3 /opt/40c3-complaint-helpline/scripts/dashboard.py --log-tz UTC --output dashboard.html helpline.log*
