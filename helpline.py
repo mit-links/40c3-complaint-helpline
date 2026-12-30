@@ -10,7 +10,7 @@ call, and hangs up once playback finishes. When a second call arrives while
 the line is busy, calls on an optional dedicated hold extension (configured
 via --hold-extension, e.g. as a delayed fallback member of an escalation
 callgroup) are placed in a FIFO hold queue with hold-prompt + hold-music and
-promoted via per-call WAVs once the active call closes.
+promoted into the normal response via current.wav once the active call closes.
 """
 
 from __future__ import annotations
@@ -491,7 +491,6 @@ class HelplineController:
                         pending["seq"],
                         token,
                     )
-                    _unlink_quietly(pending["wav_path"])
                     self._pending_promote = None
                     self._promote_next_held_locked()
                     return
@@ -529,24 +528,33 @@ class HelplineController:
         call_id = pending["id"]
         seq = pending["seq"]
         waited = pending["waited"]
-        chosen_path = pending["chosen_path"]
-        clip = pending["clip"]
-        duration = pending["duration"]
-        wav_path: Path = pending["wav_path"]
+
+        # Build directly into self.output_path so baresip's global audio_source
+        # stays pinned to a permanent file and never points to a deleted temp WAV.
+        try:
+            chosen_path, clip, segments = self._build_call_segments()
+            duration = build_audio_sequence(self.output_path, segments)
+        except Exception as exc:
+            LOG.exception("Failed preparing audio for held Call #%d: %s", seq, exc)
+            try:
+                self.send_command("hangup", call_id, self._next_token("err"))
+            except OSError:
+                pass
+            self._promote_next_held_locked()
+            return
 
         ausrc_token = self._next_token("ausrc")
         try:
-            self.send_command("ausrc", f"aufile,{wav_path}", ausrc_token)
+            self.send_command("ausrc", f"aufile,{self.output_path}", ausrc_token)
         except OSError as exc:
             LOG.warning("Call #%d ausrc send failed: %s", seq, exc)
-            _unlink_quietly(wav_path)
             return
 
         self._active_call_id = call_id
         self._active_call_seq = seq
         self._active_clip = clip
         self._active_started_at = time.monotonic()
-        self._active_wav_path = wav_path
+        self._active_wav_path = None
         self._closing_call_id = None
         self._cancel_timer_locked()
         self._cancel_fallback_timer_locked()
@@ -702,36 +710,18 @@ class HelplineController:
             call_id = entry["id"]
             seq = entry["seq"]
             waited = max(0.0, time.monotonic() - entry["queued_at"])
-            call_wav = self.output_path.with_name(f"call-{seq}.wav")
-
-            try:
-                chosen_path, clip, segments = self._build_call_segments()
-                duration = build_audio_sequence(call_wav, segments)
-            except Exception as exc:
-                LOG.exception("Failed preparing audio for held Call #%d: %s", seq, exc)
-                _unlink_quietly(call_wav)
-                try:
-                    self.send_command("hangup", call_id, self._next_token("err"))
-                except OSError:
-                    break
-                continue
 
             find_token = self._next_token("find")
             try:
                 self.send_command("callfind", call_id, find_token)
             except OSError as exc:
                 LOG.warning("Call #%d callfind send failed: %s", seq, exc)
-                _unlink_quietly(call_wav)
                 break
 
             self._pending_promote = {
                 "id": call_id,
                 "seq": seq,
                 "waited": waited,
-                "chosen_path": chosen_path,
-                "clip": clip,
-                "duration": duration,
-                "wav_path": call_wav,
                 "find_token": find_token,
             }
             self._track_inflight_locked(find_token, "callfind", call_id, seq)
@@ -790,7 +780,6 @@ class HelplineController:
             ):
                 pending = self._pending_promote
                 self._pending_promote = None
-                _unlink_quietly(pending["wav_path"])
                 LOG.info(
                     "Call #%d left hold queue (waited=%.2fs)",
                     pending["seq"],
@@ -844,7 +833,6 @@ class HelplineController:
                 call_ids.append(self._active_call_id)
             if self._pending_promote is not None:
                 call_ids.append(self._pending_promote["id"])
-                _unlink_quietly(self._pending_promote["wav_path"])
                 self._pending_promote = None
             for entry in self._hold_queue:
                 call_ids.append(entry["id"])

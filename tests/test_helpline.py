@@ -391,33 +391,41 @@ class HelplineTests(unittest.TestCase):
             ctrl.handle_message({"response": True, "token": c2_tok, "ok": False})
             self.assertEqual([e["id"] for e in ctrl._hold_queue], ["c3"])
 
-            # Call 1 ends -> sends callfind c3 (NOT ausrc yet!) using per-call call-3.wav
+            # Call 1 ends -> sends callfind c3 (NOT ausrc yet!) while leaving
+            # current.wav untouched as hold.wav until callfind ok:true.
             sent.clear()
             ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c1"})
             self.assertEqual(len(sent), 1)
             self.assertEqual(sent[0][:2], ("callfind", "c3"))
             find_tok = sent[0][2]
-            call3_wav = root / "call-3.wav"
-            self.assertTrue(call3_wav.is_file())
-            # current.wav stayed untouched as hold.wav
             self.assertAlmostEqual(wav_duration(out), 1.6, places=2)
 
-            # Only after callfind ok:true does ausrc fire
+            # Only after callfind ok:true is current.wav rebuilt and ausrc fired
             ctrl.handle_message({"response": True, "token": find_tok, "ok": True})
             self.assertEqual(len(sent), 2)
-            self.assertEqual(sent[1][:2], ("ausrc", f"aufile,{call3_wav}"))
+            self.assertEqual(sent[1][:2], ("ausrc", f"aufile,{out}"))
             self.assertEqual(ctrl._active_call_id, "c3")
+            self.assertNotAlmostEqual(wav_duration(out), 1.6, places=2)
 
-            # Closing c3 cleans up call-3.wav
+            # Closing c3 keeps current.wav intact so subsequent calls still succeed
             ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c3"})
-            self.assertFalse(call3_wav.exists())
+            self.assertTrue(out.is_file())
+
+            # Call arriving on primary extension after promotion succeeds normally
+            sent.clear()
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_INCOMING", "id": "c5", "accountaor": primary}
+            )
+            self.assertEqual([(c, p) for c, p, _ in sent], [("accept", "c5")])
+            self.assertEqual(ctrl._hold_queue, [])
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c5"})
 
             # Call arriving on hold extension when idle gets normal helpline immediately
             sent.clear()
             ctrl.handle_message(
-                {"event": True, "type": "CALL_INCOMING", "id": "c5", "accountaor": hold_aor}
+                {"event": True, "type": "CALL_INCOMING", "id": "c6", "accountaor": hold_aor}
             )
-            self.assertEqual([(c, p) for c, p, _ in sent], [("accept", "c5")])
+            self.assertEqual([(c, p) for c, p, _ in sent], [("accept", "c6")])
             self.assertEqual(ctrl._hold_queue, [])
             ctrl.shutdown()
 
@@ -461,9 +469,9 @@ class HelplineTests(unittest.TestCase):
             ctrl.handle_message({"response": True, "token": tok_c2, "ok": False})
             self.assertEqual(len(sent), 2)
             self.assertEqual(sent[1][:2], ("callfind", "c3"))
-            self.assertFalse((root / "call-2.wav").exists())
+            self.assertTrue(out.is_file())
             ctrl.shutdown()
-            self.assertFalse((root / "call-3.wav").exists())
+            self.assertTrue(out.is_file())
 
 
 if __name__ == "__main__":
