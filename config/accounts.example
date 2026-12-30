@@ -1,3 +1,4 @@
-# Copy to /etc/complaint-helpline/accounts (chmod 600) and replace CHANGE_ME_GURU3_PASSWORD
-# IPv6 (recommended on 40C3):
-<sip:94163@voip6.eventphone.de;transport=udp>;auth_user=94163;auth_pass=CHANGE_ME_GURU3_PASSWORD;regint=60;answermode=manual;audio_codecs=PCMA/8000/1,PCMU/8000/1
+# Copy to /etc/complaint-helpline/accounts (root:helpline, chmod 0640)
+# Replace CHANGE_ME_EXTENSION (twice) and CHANGE_ME_GURU3_PASSWORD on one single line.
+# IPv6 (recommended on Congress networks):
+<sip:CHANGE_ME_EXTENSION@voip6.eventphone.de;transport=udp>;auth_user=CHANGE_ME_EXTENSION;auth_pass=CHANGE_ME_GURU3_PASSWORD;regint=60;answermode=manual;audio_codecs=PCMA/8000/1,PCMU/8000/1

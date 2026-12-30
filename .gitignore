@@ -1,6 +1,10 @@
 __pycache__/
 *.py[cod]
 *.tmp
+*.log
+*.log.*
 .env
+.env.*
 accounts
+uuid
 audio/raw/

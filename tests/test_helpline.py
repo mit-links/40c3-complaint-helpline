@@ -15,6 +15,7 @@ from helpline import (
     configure_logging,
     encode_netstring,
     is_quiet_hours,
+    parse_hhmm,
 )
 
 
@@ -61,15 +62,24 @@ class HelplineTests(unittest.TestCase):
         self.assertIn(b'"accept"', frames[0])
         self.assertIn(b'"CALL_CLOSED"', frames[1])
 
-    def test_netstring_invalid_length_raises(self) -> None:
+    def test_netstring_invalid_length_raises_without_leaking_payload(self) -> None:
         dec = NetstringStreamDecoder()
-        with self.assertRaises(ValueError):
-            dec.feed(b"abc:hi,")
+        with self.assertRaises(ValueError) as ctx:
+            dec.feed(b"secret-peeruri-123:hi,")
+        self.assertNotIn("secret-peeruri", str(ctx.exception))
+        self.assertIn("bytes", str(ctx.exception))
 
     def test_netstring_oversized_frame_rejected(self) -> None:
         dec = NetstringStreamDecoder()
         with self.assertRaises(ValueError):
             dec.feed(f"{MAX_NETSTRING_BYTES + 1}:".encode("ascii"))
+
+    def test_parse_hhmm_rejects_unicode_digits(self) -> None:
+        self.assertEqual(parse_hhmm("01:30"), dt_time(1, 30))
+        with self.assertRaises(ValueError):
+            parse_hhmm("0²:00")
+        with self.assertRaises(ValueError):
+            parse_hhmm("24:00")
 
     def test_choose_response_avoids_immediate_repeat(self) -> None:
         files = [Path("a.wav"), Path("b.wav")]
@@ -98,6 +108,17 @@ class HelplineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_audio_sequence(out, [a, bad])
 
+    def test_output_path_named_hold_wav_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = make_two_path_audio(root)
+            with self.assertRaises(ValueError):
+                HelplineController(
+                    audio_dir=audio,
+                    output_path=root / "hold.wav",
+                    send_command=lambda cmd, params, token: None,
+                )
+
     def test_concurrent_incoming_does_not_hangup_active_call(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -117,10 +138,18 @@ class HelplineTests(unittest.TestCase):
             ctrl.handle_message(
                 {"event": "true", "type": "CALL_INCOMING", "id": "call-2"}
             )
+            # Empty/None call id must never trigger bare hangup ""
+            ctrl.handle_message(
+                {"event": "true", "type": "CALL_INCOMING", "id": None}
+            )
+            ctrl.handle_message({"event": "true", "type": "CALL_INCOMING", "id": ""})
             ctrl.shutdown()
-            self.assertEqual(sent, [("accept", "call-1"), ("hangup", "call-2")])
+            self.assertEqual(
+                sent,
+                [("accept", "call-1"), ("hangup", "call-2"), ("hangup", "call-1")],
+            )
 
-    def test_hangup_timer_clears_state_and_handles_oserror(self) -> None:
+    def test_hangup_timer_waits_for_call_closed_and_handles_oserror(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             audio = make_two_path_audio(root)
@@ -130,6 +159,7 @@ class HelplineTests(unittest.TestCase):
                 output_path=root / "current.wav",
                 send_command=lambda cmd, params, token: sent.append((cmd, params)),
                 hangup_grace_s=0.5,
+                hangup_fallback_s=5.0,
                 rng=random.Random(1),
             )
             ctrl.handle_message(
@@ -137,6 +167,11 @@ class HelplineTests(unittest.TestCase):
             )
             ctrl._on_hangup_timer("call-1", 1)
             self.assertEqual(sent, [("accept", "call-1"), ("hangup", "call-1")])
+            # Still tracked until CALL_CLOSED arrives so Call #1 ended is logged
+            self.assertEqual(ctrl._active_call_id, "call-1")
+            ctrl.handle_message(
+                {"event": True, "type": "CALL_CLOSED", "id": "call-1"}
+            )
             self.assertIsNone(ctrl._active_call_id)
             self.assertIsNone(ctrl._active_call_seq)
             ctrl.shutdown()
@@ -160,7 +195,28 @@ class HelplineTests(unittest.TestCase):
             self.assertIsNone(ctrl2._active_call_seq)
             ctrl2.shutdown()
 
-    def test_two_path_flow_privacy_and_append_logging(self) -> None:
+    def test_hangup_fallback_clears_when_call_closed_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = make_two_path_audio(root)
+            sent: list[tuple[str, str]] = []
+            ctrl = HelplineController(
+                audio_dir=audio,
+                output_path=root / "current.wav",
+                send_command=lambda cmd, params, token: sent.append((cmd, params)),
+                hangup_grace_s=0.5,
+                hangup_fallback_s=5.0,
+                rng=random.Random(1),
+            )
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
+            ctrl._on_hangup_timer("c1", 1)
+            self.assertEqual(ctrl._closing_call_id, "c1")
+            ctrl._on_hangup_fallback("c1", 1)
+            self.assertIsNone(ctrl._active_call_id)
+            self.assertIsNone(ctrl._closing_call_id)
+            ctrl.shutdown()
+
+    def test_two_path_flow_privacy_verbose_and_append_logging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             audio = make_two_path_audio(root)
@@ -169,8 +225,11 @@ class HelplineTests(unittest.TestCase):
             log_file.parent.mkdir(parents=True)
             log_file.write_text("existing-line\n", encoding="utf-8")
 
+            root_logger = logging.getLogger()
+            orig_handlers = list(root_logger.handlers)
+            orig_level = root_logger.level
             sent: list[tuple[str, str]] = []
-            configure_logging(log_file=log_file)
+            configure_logging(log_file=log_file, verbose=True)
             try:
                 ctrl = HelplineController(
                     audio_dir=audio,
@@ -181,6 +240,27 @@ class HelplineTests(unittest.TestCase):
                     rng=random.Random(3),
                 )
                 ctrl.prime_audio()
+
+                # Non-dict JSON ignored safely
+                ctrl.handle_message(["not", "a", "dict"])  # type: ignore[arg-type]
+
+                # Verbose response data must be redacted from logs
+                ctrl.handle_message(
+                    {
+                        "response": True,
+                        "token": "t-secret",
+                        "ok": True,
+                        "data": "sip:99999@voip6.eventphone.de",
+                    }
+                )
+                # Control chars in REGISTER param must be sanitized
+                ctrl.handle_message(
+                    {
+                        "event": True,
+                        "type": "REGISTER_OK",
+                        "param": "200 OK\nCall #99 fake\x1b[31m",
+                    }
+                )
 
                 seen_paths: set[str] = set()
                 for i in range(12):
@@ -212,13 +292,16 @@ class HelplineTests(unittest.TestCase):
                         }
                     )
                 ctrl.shutdown()
-                for handler in logging.getLogger().handlers:
+                for handler in root_logger.handlers:
                     handler.flush()
             finally:
-                for handler in list(logging.getLogger().handlers):
-                    logging.getLogger().removeHandler(handler)
+                for handler in list(root_logger.handlers):
+                    root_logger.removeHandler(handler)
                     if isinstance(handler, logging.FileHandler):
                         handler.close()
+                for handler in orig_handlers:
+                    root_logger.addHandler(handler)
+                root_logger.setLevel(orig_level)
 
             self.assertEqual(seen_paths, {"reject", "voicemail"})
             self.assertEqual(len(sent), 12)
@@ -228,11 +311,13 @@ class HelplineTests(unittest.TestCase):
             self.assertIn("path=voicemail", content)
             self.assertIn("established", content)
             self.assertNotIn("7777", content)
+            self.assertNotIn("99999", content)
             self.assertNotIn("peeruri", content)
             self.assertNotIn("secret-", content)
+            self.assertNotIn("\nCall #99 fake", content)
+            self.assertNotIn("\x1b[31m", content)
 
     def test_is_quiet_hours_and_timezone(self) -> None:
-        # 2026-12-30 is CET (UTC+1)
         self.assertFalse(
             is_quiet_hours(datetime(2026, 12, 29, 23, 59, tzinfo=timezone.utc))
         )  # 00:59 CET
@@ -245,28 +330,26 @@ class HelplineTests(unittest.TestCase):
         self.assertFalse(
             is_quiet_hours(datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc))
         )  # 10:00 CET
-        # Midnight-wrapping window
         self.assertTrue(
             is_quiet_hours(
                 datetime(2026, 12, 30, 23, 30, tzinfo=timezone.utc),
                 start=dt_time(22, 0),
                 end=dt_time(2, 0),
             )
-        )  # 00:30 CET
+        )
 
-    def test_quiet_hours_hold_queue_and_fifo_promotion(self) -> None:
+    def test_quiet_hours_hold_queue_per_call_wav_and_response_handshake(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             audio = make_two_path_audio(root)
             make_wav(audio / "hold-prompt.wav", seconds=0.3)
             make_wav(audio / "hold-music.wav", seconds=0.5)
             out = root / "current.wav"
-            sent: list[tuple[str, str]] = []
-            # 03:00 CET = 02:00 UTC -> quiet hours
+            sent: list[tuple[str, str, str]] = []
             ctrl = HelplineController(
                 audio_dir=audio,
                 output_path=out,
-                send_command=lambda cmd, params, token: sent.append((cmd, params)),
+                send_command=lambda cmd, params, token: sent.append((cmd, params, token)),
                 hangup_grace_s=0.5,
                 rng=random.Random(2),
                 max_hold_queue=2,
@@ -276,16 +359,13 @@ class HelplineTests(unittest.TestCase):
             ctrl.prime_audio()
             self.assertAlmostEqual(wav_duration(ctrl.hold_output_path), 1.6, places=2)
 
-            # Call 1 accepted normally
             ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
-            # Calls 2 & 3 placed on hold
             ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c2"})
             ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c3"})
-            # Call 4 exceeds max_hold_queue=2 -> busy rejected
             ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c4"})
 
             self.assertEqual(
-                sent,
+                [(c, p) for c, p, _ in sent],
                 [
                     ("accept", "c1"),
                     ("accept", "c2"),
@@ -295,24 +375,72 @@ class HelplineTests(unittest.TestCase):
             )
             self.assertAlmostEqual(wav_duration(out), 1.6, places=2)
 
-            # Call 2 hangs up while still on hold -> removed without disturbing c1
-            sent.clear()
-            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c2"})
-            self.assertEqual(sent, [])
+            # Empty-id CALL_CLOSED must NOT kill c1 while hold queue is non-empty
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": ""})
+            self.assertEqual(ctrl._active_call_id, "c1")
+
+            # Failed accept on c2 removes it cleanly from _hold_queue
+            c2_tok = sent[1][2]
+            ctrl.handle_message({"response": True, "token": c2_tok, "ok": False})
             self.assertEqual([e["id"] for e in ctrl._hold_queue], ["c3"])
 
-            # Call 1 ends -> Call 3 promoted via callfind + ausrc
+            # Call 1 ends -> sends callfind c3 (NOT ausrc yet!) using per-call call-3.wav
+            sent.clear()
             ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c1"})
-            self.assertEqual(
-                sent,
-                [
-                    ("callfind", "c3"),
-                    ("ausrc", f"aufile,{out}"),
-                ],
-            )
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][:2], ("callfind", "c3"))
+            find_tok = sent[0][2]
+            call3_wav = root / "call-3.wav"
+            self.assertTrue(call3_wav.is_file())
+            # current.wav stayed untouched as hold.wav
+            self.assertAlmostEqual(wav_duration(out), 1.6, places=2)
+
+            # Only after callfind ok:true does ausrc fire
+            ctrl.handle_message({"response": True, "token": find_tok, "ok": True})
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1][:2], ("ausrc", f"aufile,{call3_wav}"))
             self.assertEqual(ctrl._active_call_id, "c3")
-            self.assertEqual(ctrl._hold_queue, [])
+
+            # Closing c3 cleans up call-3.wav
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c3"})
+            self.assertFalse(call3_wav.exists())
             ctrl.shutdown()
+
+    def test_failed_callfind_skips_dead_held_caller_and_promotes_next(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = make_two_path_audio(root)
+            make_wav(audio / "hold-prompt.wav", seconds=0.3)
+            make_wav(audio / "hold-music.wav", seconds=0.5)
+            out = root / "current.wav"
+            sent: list[tuple[str, str, str]] = []
+            ctrl = HelplineController(
+                audio_dir=audio,
+                output_path=out,
+                send_command=lambda cmd, params, token: sent.append((cmd, params, token)),
+                hangup_grace_s=0.5,
+                rng=random.Random(2),
+                max_hold_queue=3,
+                hold_loops=2,
+                clock=lambda: datetime(2026, 12, 30, 2, 0, tzinfo=timezone.utc),
+            )
+            ctrl.prime_audio()
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c1"})
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c2"})
+            ctrl.handle_message({"event": True, "type": "CALL_INCOMING", "id": "c3"})
+
+            sent.clear()
+            ctrl.handle_message({"event": True, "type": "CALL_CLOSED", "id": "c1"})
+            self.assertEqual(sent[0][:2], ("callfind", "c2"))
+            tok_c2 = sent[0][2]
+
+            # c2 vanished in baresip -> callfind ok:false must NOT send ausrc; moves to c3
+            ctrl.handle_message({"response": True, "token": tok_c2, "ok": False})
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1][:2], ("callfind", "c3"))
+            self.assertFalse((root / "call-2.wav").exists())
+            ctrl.shutdown()
+            self.assertFalse((root / "call-3.wav").exists())
 
 
 if __name__ == "__main__":

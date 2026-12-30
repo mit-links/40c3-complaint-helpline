@@ -9,13 +9,13 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 - **Instant rejection (`path=reject`):** random clip from `audio/reject/` (e.g. `no-operator-available`, `mailbox-full`, `infinite-queue`, ...).
 - **Fake voicemail (`path=voicemail`):** `"Please state your complaint after the beep."` (`audio/prompt-beep.wav`), 1000 Hz beep (`audio/beep.wav`), **5 s of silence** (nothing is recorded), then a random clip from `audio/ack/` (e.g. `sorry-to-hear-that`, `duly-noted`, `routed-to-dev-null`, ...).
 
-**Concurrent callers** (configured via `--quiet-start`, `--quiet-end`, `--timezone`, and `--max-hold-queue` in `helpline.py`):
+**Concurrent callers** (configured explicitly via `--quiet-start`, `--quiet-end`, `--timezone`, and `--max-hold-queue` in `systemd/complaint-helpline.service`):
 - **10:00–01:00 (`Europe/Berlin`):** a 2nd concurrent call is rejected with `486 Rejected` so EventPhone forwards it to the configured busy target (e.g. an escalation call group).
-- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow as the active call finishes. *(EventPhone must deliver concurrent `INVITE`s to the extension for the local hold queue to trigger.)*
+- **01:00–10:00 (`Europe/Berlin`, quiet hours):** up to 3 extra callers are answered into a local FIFO hold queue playing `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat, then automatically switched into the normal flow via per-call WAVs on `tmpfs` (`/run/complaint-helpline/`) as the active call finishes. *(EventPhone must deliver concurrent `INVITE`s to the extension for the local hold queue to trigger.)*
 
 ## Logs & Stats
 
-Logs are written to `/var/log/complaint-helpline/helpline.log` (readable without `sudo`, rotated at 5 MB × 3 backups: `.1`..`.3`).
+Logs are written to `/var/log/complaint-helpline/helpline.log` (readable without `sudo`, rotated at 5 MB × 3 backups: `.1`..`.3`). Ephemeral playback WAVs live in `tmpfs` (`/run/complaint-helpline/`) to avoid SD-card wear and are read-only to `baresip`.
 
 `scripts/stats.py` prints total/busy/held counts, path and clip breakdowns, daily totals, and a 24-hour ASCII hourly histogram with an extrapolated ongoing-hour projection (`:` / `(~N)`).
 
@@ -28,10 +28,11 @@ python3 /opt/40c3-complaint-helpline/scripts/stats.py
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --since "2026-12-28 19:40"
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --json
 
-# Download logs to another machine:
+# Download logs to another machine (pass --tz UTC if the Pi logs in UTC and your laptop does not):
 scp -6 '<user>@[<pi-ipv6>]:/var/log/complaint-helpline/helpline.log*' .
+python3 /opt/40c3-complaint-helpline/scripts/stats.py --tz UTC helpline.log*
 
-# Service status and volatile stderr journal (cleared on reboot):
+# Service status and journal logs:
 sudo systemctl status baresip-helpline.service complaint-helpline.service
 journalctl -u complaint-helpline -n 50 --no-pager
 journalctl -u baresip-helpline -n 50 --no-pager
@@ -42,6 +43,10 @@ journalctl -u baresip-helpline -n 50 --no-pager
 ```bash
 cd /opt/40c3-complaint-helpline && git pull
 # Needed when hold-prompt.wav, hold-music.wav, helpline.py, or config/baresip.config change:
+sudo systemctl restart baresip-helpline.service complaint-helpline.service
+# If systemd/*.service changed:
+sudo cp systemd/baresip-helpline.service systemd/complaint-helpline.service /etc/systemd/system/
+sudo systemctl daemon-reload
 sudo systemctl restart baresip-helpline.service complaint-helpline.service
 ```
 
@@ -55,19 +60,23 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 
 `helpline.py` rescans `audio/reject/` and `audio/ack/` on every call, so changes there apply immediately without a restart. Updating `audio/hold-prompt.wav`, `audio/hold-music.wav`, `helpline.py`, or `config/baresip.config` requires restarting the systemd services. The synthesized assets (`jingle.wav`, `beep.wav`, `hold-music.wav`) can be regenerated anytime with the stdlib-only `scripts/generate_*.py` scripts.
 
-## Privacy
+## Privacy & Security Notes
 
-Only sequential call numbers, timestamps, chosen paths, clip names, durations, and registration status are logged. No audio is recorded, no caller numbers/URIs/Call-IDs are logged, and `baresip`'s stdout is suppressed (`StandardOutput=null`).
+- `complaint-helpline.service` only logs sequential call numbers, timestamps, chosen paths, clip names, durations, and sanitized registration status. No audio is recorded, no caller numbers/URIs/Call-IDs are logged, and `--verbose` redacts `ctrl_tcp` response bodies.
+- `baresip-helpline.service` suppresses stdout (`StandardOutput=null`); stderr warnings still go to `journald` (which may persist across reboots if `/var/log/journal` exists).
+- `complaint-helpline.service` has no access to `/etc/complaint-helpline` (`InaccessiblePaths=`) and is restricted to localhost IPv4 only (`IPAddressDeny=any`, `IPAddressAllow=localhost`).
+- `baresip`'s `ctrl_tcp` socket (`127.0.0.1:4444`) is unauthenticated; this setup assumes a **single-owner Pi**. On a multi-user host, block non-`helpline` loopback access to port `4444` with `nftables` (e.g. `oifname "lo" tcp dport 4444 meta skuid != "helpline" reject` and the matching `sport 4444` rule).
 
 ---
 
 ## Re-installing on a Raspberry Pi (Next Congress / One-time Setup)
 
-1. **Prepare Raspberry Pi OS, Congress Wi-Fi & basic hardening:**
-   - Flash Raspberry Pi OS Lite with SSH key-only login (`PasswordAuthentication no`).
+1. **Prepare Raspberry Pi OS, Congress Wi-Fi & baseline hardening:**
+   - Flash Raspberry Pi OS Lite with SSH key-only login. In `/etc/ssh/sshd_config.d/99-hardening.conf`, set `PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `PermitRootLogin no`, and `AllowUsers <your-user>`.
    - Connect to Congress 802.1X WPA-Enterprise Wi-Fi (check that year's CCC Network Info page; if Wi-Fi is soft-blocked on a fresh image, set regulatory domain `DE` and run `sudo rfkill unblock wifi`).
-   - Enable `ufw` and prefer IPv6 (stable SLAAC address):
+   - Enable `ufw`, verify IPv6 filtering is enabled, and prefer IPv6 (stable SLAAC address):
      ```bash
+     grep '^IPV6=yes' /etc/default/ufw
      sudo ufw default deny incoming
      sudo ufw limit 22/tcp
      sudo ufw enable
@@ -83,35 +92,37 @@ Only sequential call numbers, timestamps, chosen paths, clip names, durations, a
    sudo useradd --system --no-create-home --shell /usr/sbin/nologin helpline
    ```
 
-4. **Clone into `/opt/40c3-complaint-helpline` & set group permissions:**
+4. **Clone into `/opt/40c3-complaint-helpline` & lock down permissions:**
+   *(If you rename the install directory for a future Congress, update the paths in `systemd/*.service` and step 5 below to match.)*
    ```bash
-   sudo git clone https://github.com/mit-links/40c3-complaint-helpline.git /opt/40c3-complaint-helpline
-   sudo chown -R "$USER:helpline" /opt/40c3-complaint-helpline
-   sudo find /opt/40c3-complaint-helpline -type d -exec chmod 2750 {} +
+   sudo install -d -o "$USER" -g helpline -m 0750 /opt/40c3-complaint-helpline
+   git clone https://github.com/mit-links/40c3-complaint-helpline.git /opt/40c3-complaint-helpline
+   chmod -R u=rwX,g=rX,o= /opt/40c3-complaint-helpline
+   chmod -R go= /opt/40c3-complaint-helpline/.git
    cd /opt/40c3-complaint-helpline
    ```
 
 5. **Register SIP extension in GURU3 & configure credentials (outside git):**
-   Claim or register a SIP extension at [GURU3](https://guru3.eventphone.de/) and get the SIP password via **My Extensions → key icon**.
+   Claim a SIP extension at [GURU3](https://guru3.eventphone.de/) and use a **high-entropy SIP password** (**My Extensions → key icon**), since SIP registration uses UDP. Create the directory and files with restrictive permissions **before** writing secrets, keeping ownership `root:helpline` (read-only to `baresip`):
    ```bash
-   sudo mkdir -p /etc/complaint-helpline
+   sudo install -d -o root -g helpline -m 0750 /etc/complaint-helpline
    sudo ln -sf /opt/40c3-complaint-helpline/config/baresip.config /etc/complaint-helpline/config
-   sudo cp config/accounts.example /etc/complaint-helpline/accounts
-   # Replace 94163 (if using a different extension) and CHANGE_ME_GURU3_PASSWORD on ONE single line:
+   sudo install -o root -g helpline -m 0640 config/accounts.example /etc/complaint-helpline/accounts
+   # Replace CHANGE_ME_EXTENSION (twice) and CHANGE_ME_GURU3_PASSWORD on ONE single line:
    sudo nano -w /etc/complaint-helpline/accounts
-   # Generate uuid once so /etc/complaint-helpline can stay read-only to baresip:
+   # Generate uuid once so /etc/complaint-helpline stays read-only to baresip:
+   sudo install -o root -g helpline -m 0640 /dev/null /etc/complaint-helpline/uuid
    cat /proc/sys/kernel/random/uuid | sudo tee /etc/complaint-helpline/uuid >/dev/null
-   sudo chown -R helpline:helpline /etc/complaint-helpline
-   sudo chmod 700 /etc/complaint-helpline
-   sudo chmod 600 /etc/complaint-helpline/accounts
    ```
 
 6. **Allow EventPhone IPv6 SIP & RTP in `ufw`:**
-   Resolve that year's EventPhone SIP server IPv6 address first (it may change between Congresses; at 40C3 it was `2001:67c:20a1:2243:c70:6fff:fe63:1012`):
+   Resolve all AAAA records for that year's EventPhone SIP server (at 40C3 it was `2001:67c:20a1:2243:c70:6fff:fe63:1012`):
    ```bash
-   getent aaaa voip6.eventphone.de
-   sudo ufw allow from <EVENTPHONE_IPV6> to any port 5060 proto udp comment 'EventPhone SIP v6'
-   sudo ufw allow from <EVENTPHONE_IPV6> to any port 50000:50050 proto udp comment 'EventPhone RTP v6'
+   for ip in $(getent aaaa voip6.eventphone.de | awk '{print $1}' | sort -u); do
+     sudo ufw allow from "$ip" to any port 5060 proto udp comment 'EventPhone SIP v6'
+     sudo ufw allow from "$ip" to any port 50000:50020 proto udp comment 'EventPhone RTP v6'
+   done
+   sudo ufw status verbose
    ```
 
 7. **Install & start systemd services, then verify registration:**
@@ -131,7 +142,7 @@ Only sequential call numbers, timestamps, chosen paths, clip names, durations, a
 .
 ├── helpline.py                    # ctrl_tcp controller (two-path WAV assembly, hold queue, hangup)
 ├── config/
-│   ├── baresip.config             # Headless baresip config (aufile, aubridge, ctrl_tcp, RTP 50000-50050)
+│   ├── baresip.config             # Headless baresip config (aufile, aubridge, ctrl_tcp, RTP 50000-50020)
 │   └── accounts.example           # EventPhone SIP account template (no secrets)
 ├── scripts/
 │   ├── convert_audio.sh           # Convert audio -> 16-bit 8 kHz mono PCM WAV

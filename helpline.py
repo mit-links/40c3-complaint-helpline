@@ -6,7 +6,9 @@ concatenates audio/jingle.wav + audio/welcome.wav with either:
   - reject path:    random clip from audio/reject/
   - voicemail path: audio/prompt-beep.wav + audio/beep.wav + pause + random clip from audio/ack/
 writes the combined PCM WAV atomically for baresip's aufile module, accepts the
-call, and hangs up once playback finishes.
+call, and hangs up once playback finishes. During configured quiet hours,
+concurrent callers are placed in a FIFO hold queue with hold-prompt + hold-music
+and promoted via per-call WAVs once the active call closes.
 """
 
 from __future__ import annotations
@@ -18,9 +20,11 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import random
+import re
 import shutil
 import signal
 import socket
+import tempfile
 import threading
 import time
 import wave
@@ -32,8 +36,9 @@ LOG = logging.getLogger("complaint-helpline")
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 4444
-DEFAULT_OUTPUT_WAV = Path("/var/lib/complaint-helpline/current.wav")
+DEFAULT_OUTPUT_WAV = Path("/run/complaint-helpline/current.wav")
 DEFAULT_HANGUP_GRACE_S = 0.8
+DEFAULT_HANGUP_FALLBACK_S = 3.0
 DEFAULT_PAUSE_SECONDS = 5.0
 DEFAULT_QUIET_START = dt_time(1, 0)
 DEFAULT_QUIET_END = dt_time(10, 0)
@@ -43,12 +48,31 @@ DEFAULT_HOLD_LOOPS = 8
 MAX_NETSTRING_BYTES = 1_048_576
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_log_text(value: object, max_len: int = 200) -> str:
+    """Strip control/escape characters and bound length before logging."""
+    cleaned = _CTRL_CHARS_RE.sub("?", str(value))
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
+def _normalize_call_id(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def parse_hhmm(value: str) -> dt_time:
     """Parse an HH:MM (24-hour) wall-clock time string."""
     parts = value.strip().split(":")
-    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+    if (
+        len(parts) != 2
+        or not (parts[0].isascii() and parts[0].isdigit())
+        or not (parts[1].isascii() and parts[1].isdigit())
+    ):
         raise ValueError(f"Invalid HH:MM time: {value!r}")
     hour, minute = int(parts[0]), int(parts[1])
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
@@ -78,18 +102,31 @@ def is_quiet_hours(
     return cur >= start or cur < end
 
 
+def _unlink_quietly(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
 def _copy_file_atomic(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst.parent / f".{dst.name}.{os.getpid()}.copy.tmp"
+    tmp_path: Path | None = None
     try:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        shutil.copyfile(src, tmp_path)
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp", delete=False
+        ) as dst_fh:
+            tmp_path = Path(dst_fh.name)
+            with src.open("rb") as src_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+        os.chmod(tmp_path, 0o640)
         os.replace(str(tmp_path), str(dst))
-    except Exception:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        raise
+        tmp_path = None
+    finally:
+        _unlink_quietly(tmp_path)
 
 
 def encode_netstring(payload: dict) -> bytes:
@@ -116,8 +153,9 @@ class NetstringStreamDecoder:
                 break
             length_bytes = self._buf[:colon]
             if not length_bytes.isdigit():
+                bad_len = len(length_bytes)
                 self._buf.clear()
-                raise ValueError(f"Invalid netstring length prefix: {length_bytes!r}")
+                raise ValueError(f"Invalid netstring length prefix ({bad_len} bytes)")
             length = int(length_bytes)
             if length > MAX_NETSTRING_BYTES:
                 self._buf.clear()
@@ -168,7 +206,7 @@ def build_audio_sequence(
     """Concatenate WAV file paths and silence durations (floats, in seconds).
 
     All WAV segments must share identical (nchannels, sampwidth, framerate).
-    Writes atomically via a temporary file in output_path.parent and returns
+    Writes atomically via NamedTemporaryFile in output_path.parent and returns
     the total duration in seconds.
     """
     if not segments:
@@ -201,31 +239,36 @@ def build_audio_sequence(
     total_frames = 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = output_path.parent / f".{output_path.name}.{os.getpid()}.tmp"
+    tmp_path: Path | None = None
     try:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        with wave.open(str(tmp_path), "wb") as owf:
-            owf.setnchannels(nchannels)
-            owf.setsampwidth(sampwidth)
-            owf.setframerate(framerate)
-            for kind, value in chunks:
-                if kind == "wav":
-                    assert isinstance(value, Path)
-                    with wave.open(str(value), "rb") as rwf:
-                        owf.writeframes(rwf.readframes(rwf.getnframes()))
-                        total_frames += rwf.getnframes()
-                else:
-                    assert isinstance(value, float)
-                    silence_frames = int(round(value * framerate))
-                    if silence_frames > 0:
-                        owf.writeframes(b"\x00" * (silence_frames * bytes_per_frame))
-                        total_frames += silence_frames
+        with tempfile.NamedTemporaryFile(
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            with wave.open(fh, "wb") as owf:
+                owf.setnchannels(nchannels)
+                owf.setsampwidth(sampwidth)
+                owf.setframerate(framerate)
+                for kind, value in chunks:
+                    if kind == "wav":
+                        assert isinstance(value, Path)
+                        with wave.open(str(value), "rb") as rwf:
+                            owf.writeframes(rwf.readframes(rwf.getnframes()))
+                            total_frames += rwf.getnframes()
+                    else:
+                        assert isinstance(value, float)
+                        silence_frames = int(round(value * framerate))
+                        if silence_frames > 0:
+                            owf.writeframes(b"\x00" * (silence_frames * bytes_per_frame))
+                            total_frames += silence_frames
+        os.chmod(tmp_path, 0o640)
         os.replace(str(tmp_path), str(output_path))
-    except Exception:
-        if tmp_path.exists() or tmp_path.is_symlink():
-            tmp_path.unlink()
-        raise
+        tmp_path = None
+    finally:
+        _unlink_quietly(tmp_path)
 
     return total_frames / float(framerate)
 
@@ -236,7 +279,7 @@ def _is_event_message(msg: dict) -> bool:
 
 
 class HelplineController:
-    """Manages two-path call state and sends commands to baresip."""
+    """Manages two-path call state, hold queue, and ctrl_tcp commands."""
 
     def __init__(
         self,
@@ -252,13 +295,19 @@ class HelplineController:
         max_hold_queue: int = DEFAULT_MAX_HOLD_QUEUE,
         hold_loops: int = DEFAULT_HOLD_LOOPS,
         clock: Callable[[], datetime] | None = None,
+        hangup_fallback_s: float = DEFAULT_HANGUP_FALLBACK_S,
     ) -> None:
+        if output_path.name == "hold.wav":
+            raise ValueError("output_path must not be named 'hold.wav'")
+        # Validate timezone eagerly at startup instead of waiting for a 2nd caller.
+        self._tz = ZoneInfo(timezone)
         self.audio_dir = audio_dir
         self.output_path = output_path
         self.hold_output_path = self.output_path.with_name("hold.wav")
         self.pause_seconds = max(0.0, pause_seconds)
         self.send_command = send_command
-        self.hangup_grace_s = hangup_grace_s
+        self.hangup_grace_s = max(0.0, hangup_grace_s)
+        self.hangup_fallback_s = max(0.1, hangup_fallback_s)
         self.rng = rng or random.Random()
         self.quiet_start = quiet_start
         self.quiet_end = quiet_end
@@ -268,6 +317,7 @@ class HelplineController:
         self.clock = clock
 
         self._lock = threading.Lock()
+        self._closed = False
         self._last_reject: Path | None = None
         self._last_ack: Path | None = None
         self._call_seq = 0
@@ -275,8 +325,13 @@ class HelplineController:
         self._active_call_seq: int | None = None
         self._active_clip: Path | None = None
         self._active_started_at: float | None = None
+        self._active_wav_path: Path | None = None
+        self._closing_call_id: str | None = None
         self._hold_queue: list[dict] = []
+        self._pending_promote: dict | None = None
+        self._inflight: dict[str, dict] = {}
         self._hangup_timer: threading.Timer | None = None
+        self._fallback_timer: threading.Timer | None = None
         self._token_seq = 0
 
     def _is_quiet_now(self) -> bool:
@@ -355,15 +410,46 @@ class HelplineController:
             self._hangup_timer.cancel()
             self._hangup_timer = None
 
+    def _cancel_fallback_timer_locked(self) -> None:
+        if self._fallback_timer is not None:
+            self._fallback_timer.cancel()
+            self._fallback_timer = None
+
     def _clear_active_call_locked(self) -> None:
         self._cancel_timer_locked()
+        self._cancel_fallback_timer_locked()
+        wav_path = self._active_wav_path
         self._active_call_id = None
         self._active_call_seq = None
         self._active_clip = None
         self._active_started_at = None
+        self._active_wav_path = None
+        self._closing_call_id = None
+        if wav_path is not None and wav_path != self.output_path:
+            _unlink_quietly(wav_path)
+
+    def _cleanup_stale_call_wavs(self) -> None:
+        parent = self.output_path.parent
+        if not parent.is_dir():
+            return
+        for entry in parent.iterdir():
+            if (
+                entry.is_file()
+                and entry.name.startswith("call-")
+                and entry.suffix == ".wav"
+            ):
+                _unlink_quietly(entry)
+
+    def _track_inflight_locked(
+        self, token: str, cmd: str, call_id: str, seq: int | None
+    ) -> None:
+        self._inflight[token] = {"cmd": cmd, "call_id": call_id, "seq": seq}
 
     def prime_audio(self) -> None:
         """Ensure the aufile output WAV and looped hold WAV exist on startup."""
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cleanup_stale_call_wavs()
+
         hold_segments = self._hold_segments()
         hold_info = "none"
         if hold_segments:
@@ -396,16 +482,18 @@ class HelplineController:
         )
 
     def handle_message(self, msg: dict) -> None:
+        if not isinstance(msg, dict):
+            return
         if not _is_event_message(msg):
             if msg.get("response"):
-                LOG.debug("Response: %s", msg)
+                self._on_response(msg)
             return
 
         event_type = msg.get("type")
         if event_type == "CALL_INCOMING":
             self._on_call_incoming(msg)
         elif event_type == "CALL_ESTABLISHED":
-            call_id = str(msg.get("id", ""))
+            call_id = _normalize_call_id(msg.get("id"))
             with self._lock:
                 if call_id == self._active_call_id and self._active_call_seq is not None:
                     LOG.info("Call #%d established", self._active_call_seq)
@@ -417,23 +505,136 @@ class HelplineController:
         elif event_type == "CALL_CLOSED":
             self._on_call_closed(msg)
         elif event_type in ("REGISTER_OK", "REGISTER_FAIL", "UNREGISTERING"):
-            LOG.info(
-                "Registration event: %s (%s)",
-                event_type,
-                msg.get("param", msg.get("accountaor", "")),
-            )
+            detail = _sanitize_log_text(msg.get("param", msg.get("accountaor", "")))
+            LOG.info("Registration event: %s (%s)", event_type, detail)
 
-    def _on_call_incoming(self, msg: dict) -> None:
-        call_id = str(msg.get("id", ""))
+    def _on_response(self, msg: dict) -> None:
+        token = _sanitize_log_text(msg.get("token", ""), max_len=64)
+        ok = msg.get("ok")
+        # Never log raw msg/"data" as baresip responses can include caller URIs or AORs.
+        LOG.debug("Response: token=%s ok=%s", token, ok)
+        if not token:
+            return
 
         with self._lock:
-            if call_id and (
+            if self._closed:
+                return
+            info = self._inflight.pop(token, None)
+            if info is None:
+                return
+            cmd = info["cmd"]
+            call_id = info["call_id"]
+            seq = info["seq"]
+
+            if cmd == "callfind":
+                pending = self._pending_promote
+                if pending is None or pending["find_token"] != token:
+                    return
+                if ok is False:
+                    LOG.warning(
+                        "Call #%d callfind failed (token=%s); skipping promotion",
+                        pending["seq"],
+                        token,
+                    )
+                    _unlink_quietly(pending["wav_path"])
+                    self._pending_promote = None
+                    self._promote_next_held_locked()
+                    return
+                self._finish_promote_locked(pending)
+                return
+
+            if ok is not False:
+                return
+
+            LOG.warning(
+                "Command %s failed for Call #%s (token=%s)",
+                cmd,
+                seq if seq is not None else "?",
+                token,
+            )
+            if cmd == "accept":
+                if call_id == self._active_call_id:
+                    self._clear_active_call_locked()
+                    self._promote_next_held_locked()
+                else:
+                    self._hold_queue = [
+                        e for e in self._hold_queue if e["id"] != call_id
+                    ]
+            elif cmd == "ausrc":
+                if call_id == self._active_call_id:
+                    try:
+                        self.send_command("hangup", call_id, self._next_token("err"))
+                    except OSError:
+                        pass
+                    self._clear_active_call_locked()
+                    self._promote_next_held_locked()
+
+    def _finish_promote_locked(self, pending: dict) -> None:
+        self._pending_promote = None
+        call_id = pending["id"]
+        seq = pending["seq"]
+        waited = pending["waited"]
+        chosen_path = pending["chosen_path"]
+        clip = pending["clip"]
+        duration = pending["duration"]
+        wav_path: Path = pending["wav_path"]
+
+        ausrc_token = self._next_token("ausrc")
+        try:
+            self.send_command("ausrc", f"aufile,{wav_path}", ausrc_token)
+        except OSError as exc:
+            LOG.warning("Call #%d ausrc send failed: %s", seq, exc)
+            _unlink_quietly(wav_path)
+            return
+
+        self._active_call_id = call_id
+        self._active_call_seq = seq
+        self._active_clip = clip
+        self._active_started_at = time.monotonic()
+        self._active_wav_path = wav_path
+        self._closing_call_id = None
+        self._cancel_timer_locked()
+        self._cancel_fallback_timer_locked()
+        self._track_inflight_locked(ausrc_token, "ausrc", call_id, seq)
+
+        wait_s = max(0.5, duration + self.hangup_grace_s)
+        LOG.info(
+            "Call #%d promoted from hold (waited=%.2fs) -> playing path=%s clip=%s (%.2fs)",
+            seq,
+            waited,
+            chosen_path,
+            clip.name,
+            duration,
+        )
+        timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
+        timer.daemon = True
+        self._hangup_timer = timer
+        timer.start()
+
+    def _on_call_incoming(self, msg: dict) -> None:
+        call_id = _normalize_call_id(msg.get("id"))
+
+        with self._lock:
+            if self._closed:
+                return
+            if not call_id:
+                LOG.warning("Ignoring CALL_INCOMING with empty call id")
+                return
+
+            if (
                 call_id == self._active_call_id
+                or (
+                    self._pending_promote is not None
+                    and call_id == self._pending_promote["id"]
+                )
                 or any(entry["id"] == call_id for entry in self._hold_queue)
             ):
                 return
 
-            if self._active_call_id is not None:
+            line_busy = (
+                self._active_call_id is not None or self._pending_promote is not None
+            )
+            if line_busy:
                 quiet = self._is_quiet_now()
                 hold_available = bool(self._hold_segments())
                 if (
@@ -446,24 +647,42 @@ class HelplineController:
                         _copy_file_atomic(self.hold_output_path, self.output_path)
                     except Exception as exc:
                         LOG.exception("Failed preparing hold audio: %s", exc)
-                        self.send_command("hangup", call_id, self._next_token("err"))
+                        try:
+                            self.send_command(
+                                "hangup", call_id, self._next_token("err")
+                            )
+                        except OSError:
+                            pass
                         return
 
-                    self._call_seq += 1
-                    seq = self._call_seq
+                    next_seq = self._call_seq + 1
+                    hold_token = self._next_token("hold")
+                    try:
+                        self.send_command("accept", call_id, hold_token)
+                    except OSError as exc:
+                        LOG.warning("Hold accept send failed: %s", exc)
+                        return
+
+                    self._call_seq = next_seq
                     self._hold_queue.append(
-                        {"id": call_id, "seq": seq, "queued_at": time.monotonic()}
+                        {
+                            "id": call_id,
+                            "seq": next_seq,
+                            "queued_at": time.monotonic(),
+                        }
                     )
+                    self._track_inflight_locked(hold_token, "accept", call_id, next_seq)
                     LOG.info(
                         "Call #%d received -> placed on hold (queue=%d)",
-                        seq,
+                        next_seq,
                         len(self._hold_queue),
                     )
-                    self.send_command("accept", call_id, self._next_token("hold"))
                     return
 
-                reason = "escalation" if not quiet else (
-                    "hold-queue-full" if hold_available else "no-hold-audio"
+                reason = (
+                    "escalation"
+                    if not quiet
+                    else ("hold-queue-full" if hold_available else "no-hold-audio")
                 )
                 LOG.info("Rejecting concurrent incoming call (busy, %s)", reason)
                 try:
@@ -477,83 +696,93 @@ class HelplineController:
                 duration = build_audio_sequence(self.output_path, segments)
             except Exception as exc:
                 LOG.exception("Failed preparing call audio: %s", exc)
-                self.send_command("hangup", call_id, self._next_token("err"))
+                try:
+                    self.send_command("hangup", call_id, self._next_token("err"))
+                except OSError:
+                    pass
                 return
 
-            self._call_seq += 1
-            seq = self._call_seq
+            next_seq = self._call_seq + 1
+            accept_token = self._next_token("accept")
+            try:
+                self.send_command("accept", call_id, accept_token)
+            except OSError as exc:
+                LOG.warning("Accept send failed: %s", exc)
+                return
+
+            self._call_seq = next_seq
             self._active_call_id = call_id
-            self._active_call_seq = seq
+            self._active_call_seq = next_seq
             self._active_clip = clip
             self._active_started_at = time.monotonic()
+            self._active_wav_path = None
+            self._closing_call_id = None
             self._cancel_timer_locked()
+            self._cancel_fallback_timer_locked()
+            self._track_inflight_locked(accept_token, "accept", call_id, next_seq)
 
             wait_s = max(0.5, duration + self.hangup_grace_s)
             LOG.info(
                 "Call #%d received -> playing path=%s clip=%s (%.2fs)",
-                seq,
+                next_seq,
                 chosen_path,
                 clip.name,
                 duration,
             )
-            self.send_command("accept", call_id, self._next_token("accept"))
-
-            timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
+            timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, next_seq))
             timer.daemon = True
             self._hangup_timer = timer
             timer.start()
 
     def _promote_next_held_locked(self) -> None:
-        while self._hold_queue and self._active_call_id is None:
+        while (
+            not self._closed
+            and self._hold_queue
+            and self._active_call_id is None
+            and self._pending_promote is None
+        ):
             entry = self._hold_queue.pop(0)
             call_id = entry["id"]
             seq = entry["seq"]
             waited = max(0.0, time.monotonic() - entry["queued_at"])
+            call_wav = self.output_path.with_name(f"call-{seq}.wav")
 
             try:
                 chosen_path, clip, segments = self._build_call_segments()
-                duration = build_audio_sequence(self.output_path, segments)
+                duration = build_audio_sequence(call_wav, segments)
             except Exception as exc:
                 LOG.exception("Failed preparing audio for held Call #%d: %s", seq, exc)
+                _unlink_quietly(call_wav)
                 try:
                     self.send_command("hangup", call_id, self._next_token("err"))
                 except OSError:
-                    pass
+                    break
                 continue
 
-            self._active_call_id = call_id
-            self._active_call_seq = seq
-            self._active_clip = clip
-            self._active_started_at = time.monotonic()
-            self._cancel_timer_locked()
-
-            wait_s = max(0.5, duration + self.hangup_grace_s)
-            LOG.info(
-                "Call #%d promoted from hold (waited=%.2fs) -> playing path=%s clip=%s (%.2fs)",
-                seq,
-                waited,
-                chosen_path,
-                clip.name,
-                duration,
-            )
+            find_token = self._next_token("find")
             try:
-                self.send_command("callfind", call_id, self._next_token("find"))
-                self.send_command(
-                    "ausrc", f"aufile,{self.output_path}", self._next_token("ausrc")
-                )
+                self.send_command("callfind", call_id, find_token)
             except OSError as exc:
-                LOG.warning("Call #%d promote command failed: %s", seq, exc)
-                self._clear_active_call_locked()
-                continue
+                LOG.warning("Call #%d callfind send failed: %s", seq, exc)
+                _unlink_quietly(call_wav)
+                break
 
-            timer = threading.Timer(wait_s, self._on_hangup_timer, args=(call_id, seq))
-            timer.daemon = True
-            self._hangup_timer = timer
-            timer.start()
+            self._pending_promote = {
+                "id": call_id,
+                "seq": seq,
+                "waited": waited,
+                "chosen_path": chosen_path,
+                "clip": clip,
+                "duration": duration,
+                "wav_path": call_wav,
+                "find_token": find_token,
+            }
+            self._track_inflight_locked(find_token, "callfind", call_id, seq)
+            return
 
     def _on_hangup_timer(self, call_id: str, seq: int) -> None:
         with self._lock:
-            if self._active_call_id != call_id:
+            if self._closed or self._active_call_id != call_id:
                 return
             self._hangup_timer = None
             LOG.info("Call #%d clip finished; hanging up", seq)
@@ -561,15 +790,60 @@ class HelplineController:
                 self.send_command("hangup", call_id, self._next_token("hangup"))
             except OSError as exc:
                 LOG.warning("Call #%d hangup send failed: %s", seq, exc)
-            finally:
                 self._clear_active_call_locked()
                 self._promote_next_held_locked()
+                return
+
+            # Keep active call tracked briefly so CALL_CLOSED logs Call #N ended
+            # and triggers FIFO promotion cleanly.
+            self._closing_call_id = call_id
+            self._cancel_fallback_timer_locked()
+            fb = threading.Timer(
+                self.hangup_fallback_s, self._on_hangup_fallback, args=(call_id, seq)
+            )
+            fb.daemon = True
+            self._fallback_timer = fb
+            fb.start()
+
+    def _on_hangup_fallback(self, call_id: str, seq: int) -> None:
+        with self._lock:
+            if (
+                self._closed
+                or self._active_call_id != call_id
+                or self._closing_call_id != call_id
+            ):
+                return
+            self._fallback_timer = None
+            LOG.warning(
+                "Call #%d did not emit CALL_CLOSED after hangup; clearing state", seq
+            )
+            self._clear_active_call_locked()
+            self._promote_next_held_locked()
 
     def _on_call_closed(self, msg: dict) -> None:
-        call_id = str(msg.get("id", ""))
+        call_id = _normalize_call_id(msg.get("id"))
         with self._lock:
+            if self._closed:
+                return
+
+            if (
+                self._pending_promote is not None
+                and call_id
+                and self._pending_promote["id"] == call_id
+            ):
+                pending = self._pending_promote
+                self._pending_promote = None
+                _unlink_quietly(pending["wav_path"])
+                LOG.info(
+                    "Call #%d left hold queue (waited=%.2fs)",
+                    pending["seq"],
+                    pending["waited"],
+                )
+                self._promote_next_held_locked()
+                return
+
             for idx, entry in enumerate(self._hold_queue):
-                if entry["id"] == call_id:
+                if call_id and entry["id"] == call_id:
                     self._hold_queue.pop(idx)
                     waited = max(0.0, time.monotonic() - entry["queued_at"])
                     LOG.info(
@@ -579,8 +853,13 @@ class HelplineController:
                     )
                     return
 
-            if self._active_call_id == call_id or (
-                self._active_call_id is not None and not call_id
+            allow_empty_match = (
+                not call_id
+                and not self._hold_queue
+                and self._pending_promote is None
+            )
+            if self._active_call_id is not None and (
+                (call_id and self._active_call_id == call_id) or allow_empty_match
             ):
                 elapsed = (
                     time.monotonic() - self._active_started_at
@@ -600,7 +879,35 @@ class HelplineController:
 
     def shutdown(self) -> None:
         with self._lock:
+            self._closed = True
             self._cancel_timer_locked()
+            self._cancel_fallback_timer_locked()
+            call_ids: list[str] = []
+            if self._active_call_id:
+                call_ids.append(self._active_call_id)
+            if self._pending_promote is not None:
+                call_ids.append(self._pending_promote["id"])
+                _unlink_quietly(self._pending_promote["wav_path"])
+                self._pending_promote = None
+            for entry in self._hold_queue:
+                call_ids.append(entry["id"])
+            self._hold_queue.clear()
+            self._inflight.clear()
+            wav_path = self._active_wav_path
+            self._active_call_id = None
+            self._active_call_seq = None
+            self._active_clip = None
+            self._active_started_at = None
+            self._active_wav_path = None
+            self._closing_call_id = None
+
+            for cid in call_ids:
+                try:
+                    self.send_command("hangup", cid, self._next_token("shutdown"))
+                except OSError:
+                    pass
+            if wav_path is not None and wav_path != self.output_path:
+                _unlink_quietly(wav_path)
 
 
 def run_client(
@@ -617,14 +924,18 @@ def run_client(
     hold_loops: int = DEFAULT_HOLD_LOOPS,
 ) -> int:
     stop_event = threading.Event()
+    received_signal: list[int] = []
 
     def _handle_signal(signum: int, _frame: object) -> None:
-        LOG.info("Received signal %d, shutting down", signum)
+        # Avoid logging inside signal handlers (non-reentrant BufferedWriter).
+        if not received_signal:
+            received_signal.append(signum)
         stop_event.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    primed = False
     backoff = 1.0
     while not stop_event.is_set():
         sock_lock = threading.Lock()
@@ -636,8 +947,9 @@ def run_client(
                 payload["token"] = token
             data = encode_netstring(payload)
             with sock_lock:
-                if sock is not None:
-                    sock.sendall(data)
+                if sock is None:
+                    raise ConnectionError("ctrl_tcp socket is not connected")
+                sock.sendall(data)
 
         controller = HelplineController(
             audio_dir=audio_dir,
@@ -651,7 +963,16 @@ def run_client(
             max_hold_queue=max_hold_queue,
             hold_loops=hold_loops,
         )
-        controller.prime_audio()
+
+        if not primed:
+            try:
+                controller.prime_audio()
+                primed = True
+            except Exception as exc:
+                LOG.exception("Failed priming audio: %s (retrying in %.1fs)", exc, backoff)
+                stop_event.wait(backoff)
+                backoff = min(backoff * 2.0, 15.0)
+                continue
 
         try:
             LOG.info("Connecting to baresip ctrl_tcp at %s:%d", host, port)
@@ -678,7 +999,9 @@ def run_client(
                     controller.handle_message(msg)
         except (OSError, ValueError) as exc:
             if not stop_event.is_set():
-                LOG.warning("ctrl_tcp connection error: %s (retrying in %.1fs)", exc, backoff)
+                LOG.warning(
+                    "ctrl_tcp connection error: %s (retrying in %.1fs)", exc, backoff
+                )
         finally:
             controller.shutdown()
             with sock_lock:
@@ -693,11 +1016,13 @@ def run_client(
             stop_event.wait(backoff)
             backoff = min(backoff * 2.0, 15.0)
 
+    if received_signal:
+        LOG.info("Received signal %d, shutting down", received_signal[0])
     return 0
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="40C3 EventPhone complaint helpline")
+    parser = argparse.ArgumentParser(description="EventPhone complaint helpline controller")
     parser.add_argument("--host", default=DEFAULT_HOST, help="baresip ctrl_tcp host")
     parser.add_argument(
         "--port", type=int, default=DEFAULT_PORT, help="baresip ctrl_tcp port"
@@ -762,7 +1087,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional append-only rotating log file path",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
-    return parser.parse_args()
+    args = parser.parse_args()
+    # Validate timezone immediately so bad CLI flags fail before entering run_client.
+    ZoneInfo(args.timezone)
+    return args
 
 
 def configure_logging(log_file: Path | None = None, verbose: bool = False) -> None:

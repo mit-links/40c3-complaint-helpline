@@ -72,7 +72,7 @@ class StatsTests(unittest.TestCase):
                 {"2026-12-28 19:00": 3, "2026-12-29 01:00": 1},
             )
 
-    def test_rotated_log_discovery_and_chronological_order(self) -> None:
+    def test_rotated_log_discovery_dedup_and_directory_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             active = root / "helpline.log"
@@ -82,8 +82,11 @@ class StatsTests(unittest.TestCase):
             rot1.write_text("", encoding="utf-8")
             active.write_text("", encoding="utf-8")
 
-            ordered = stats.discover_log_files([active, rot1, rot2])
+            ordered = stats.discover_log_files([active, rot1, rot2, active])
             self.assertEqual(ordered, [rot2, rot1, active])
+
+            with self.assertRaises(FileNotFoundError):
+                stats.discover_log_files([root])
 
             orig_default = stats.DEFAULT_LOG_PATH
             try:
@@ -93,7 +96,7 @@ class StatsTests(unittest.TestCase):
             finally:
                 stats.DEFAULT_LOG_PATH = orig_default
 
-    def test_since_filtering(self) -> None:
+    def test_since_filtering_and_aware_since(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "helpline.log"
             log.write_text(SAMPLE_LOG, encoding="utf-8")
@@ -105,6 +108,22 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(result["completed_calls"], 1)
             self.assertEqual(result["early_hangups"], 1)
 
+            aware = stats.parse_since("2026-12-28T19:40:30+01:00", tz_name="Europe/Berlin")
+            self.assertIsNone(aware.tzinfo)
+            result2 = stats.parse_logs([log], since=aware, tz_name="Europe/Berlin")
+            self.assertEqual(result2["total_calls"], 2)
+
+    def test_corrupt_timestamp_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(
+                "2026-99-99 99:99:99,000 INFO complaint-helpline: corrupt\n"
+                + SAMPLE_LOG,
+                encoding="utf-8",
+            )
+            result = stats.parse_logs([log])
+            self.assertEqual(result["total_calls"], 4)
+
     def test_cli_text_json_and_empty_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "helpline.log"
@@ -115,7 +134,7 @@ class StatsTests(unittest.TestCase):
                 rc = stats.main([str(log)])
             self.assertEqual(rc, 0)
             text = buf.getvalue()
-            self.assertIn("Total calls:     4 (busy ignored: 1)", text)
+            self.assertIn("Total calls:     4 (busy: 1)", text)
             self.assertIn("voicemail", text)
             self.assertIn("reject", text)
 
@@ -143,10 +162,10 @@ class StatsTests(unittest.TestCase):
 
     def test_last_24h_buckets_and_histogram_unscaled(self) -> None:
         by_hour = {
-            "2026-12-28 19:00": 3,  # >24h old relative to 2026-12-29 20:30
-            "2026-12-28 21:00": 1,  # oldest bucket in window
+            "2026-12-28 19:00": 3,
+            "2026-12-28 21:00": 1,
             "2026-12-29 01:00": 4,
-            "2026-12-29 20:00": 2,  # newest bucket in window
+            "2026-12-29 20:00": 2,
         }
         now = datetime(2026, 12, 29, 20, 30, 0)
         buckets = stats.build_last_24h_buckets(by_hour, now=now)
@@ -164,7 +183,7 @@ class StatsTests(unittest.TestCase):
         self.assertIn("  12-29 01:00    4 | ####", lines)
         self.assertEqual(lines[-1], "  12-29 20:00    2 | ##")
 
-    def test_last_24h_histogram_scaled(self) -> None:
+    def test_last_24h_histogram_scaled_and_legend_suppression(self) -> None:
         buckets = [
             ("2026-12-29 18:00", 1),
             ("2026-12-29 19:00", 64),
@@ -178,6 +197,11 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(lines[2], "  12-29 19:00   64 | " + "#" * 32)
         self.assertEqual(lines[3], "  12-29 20:00    0 |")
 
+        # Heavy scaling where projected delta rounds to 0 columns omits ': = projected'
+        heavy = [("2026-12-29 18:00", 1000), ("2026-12-29 19:00", 10)]
+        hlines = stats.format_last_24h_histogram(heavy, max_width=32, projected_last=12)
+        self.assertNotIn(": = projected", hlines[0])
+
     def test_format_stats_includes_last_24h_histogram(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "helpline.log"
@@ -190,7 +214,7 @@ class StatsTests(unittest.TestCase):
             self.assertIn("  12-29 01:00    1 | #", rendered)
             self.assertNotIn("By hour:", rendered)
 
-    def test_project_current_hour_edge_cases(self) -> None:
+    def test_project_current_hour_edge_cases_and_since(self) -> None:
         self.assertIsNone(
             stats.project_current_hour(5, datetime(2026, 12, 29, 20, 4, 59))
         )
@@ -202,6 +226,15 @@ class StatsTests(unittest.TestCase):
         )
         self.assertEqual(
             stats.project_current_hour(4, datetime(2026, 12, 29, 20, 59, 59)), 4
+        )
+        # --since at 14:20, now at 14:30 -> 10 min elapsed, 2 calls => 12/hr
+        self.assertEqual(
+            stats.project_current_hour(
+                2,
+                datetime(2026, 12, 29, 14, 30, 0),
+                since=datetime(2026, 12, 29, 14, 20, 0),
+            ),
+            12,
         )
 
     def test_histogram_projection_unscaled_and_scaled(self) -> None:
@@ -235,7 +268,7 @@ class StatsTests(unittest.TestCase):
         self.assertTrue(bar_part.endswith(":"))
         self.assertTrue(scaled[2].endswith(" (~40)"))
 
-    def test_parse_hold_queue_and_busy_escalation_lines(self) -> None:
+    def test_parse_hold_queue_and_since_boundary(self) -> None:
         hold_log = """\
 2026-12-30 02:00:00,000 INFO complaint-helpline: Call #1 received -> playing path=reject clip=01-no-operator-available.wav (10.00s)
 2026-12-30 02:00:02,000 INFO complaint-helpline: Call #2 received -> placed on hold (queue=1)
@@ -261,7 +294,17 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(result["early_hangups"], 1)
             self.assertEqual(result["by_path"], {"reject": 1, "voicemail": 1})
             rendered = stats.format_stats(result, now=now)
-            self.assertIn("Total calls:     3 (busy ignored: 1, held: 2, left hold: 1)", rendered)
+            self.assertIn("Total calls:     3 (busy: 1, held: 2, left hold: 1)", rendered)
+
+            # --since between held arrival (02:00:03) and promotion (02:00:10) must NOT count Call #3
+            after = stats.parse_logs(
+                [log], since=datetime(2026, 12, 30, 2, 0, 5), now=now
+            )
+            self.assertEqual(after["total_calls"], 0)
+            self.assertEqual(after["by_path"], {})
+            self.assertEqual(after["completed_calls"], 0)
+            self.assertEqual(after["early_hangups"], 0)
+            self.assertIsNone(after["avg_listen_seconds"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand call statistics parser for 40C3 Complaint Helpline logs.
+"""On-demand call statistics parser for EventPhone Complaint Helpline logs.
 
 Reads /var/log/complaint-helpline/helpline.log (and rotated backups) or any
 explicitly provided log file paths, printing privacy-safe call counts without
@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Sequence
+from zoneinfo import ZoneInfo
 
 DEFAULT_LOG_PATH = Path("/var/log/complaint-helpline/helpline.log")
 HISTOGRAM_MAX_WIDTH = 32
@@ -31,7 +32,9 @@ LEGACY_CALL_RE = re.compile(
     r"^Call #(?P<seq>\d+) received -> playing (?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
 )
 BUSY_RE = re.compile(r"^(?:Ignoring|Rejecting) concurrent incoming call \(busy.*\)$")
-HOLD_RE = re.compile(r"^Call #(?P<seq>\d+) received -> placed on hold \(queue=(?P<queue>\d+)\)$")
+HOLD_RE = re.compile(
+    r"^Call #(?P<seq>\d+) received -> placed on hold \(queue=(?P<queue>\d+)\)$"
+)
 PROMOTED_RE = re.compile(
     r"^Call #(?P<seq>\d+) promoted from hold \(waited=(?P<waited>\d+(?:\.\d+)?)s\) -> playing path=(?P<path>\S+) clip=(?P<clip>\S+) \((?P<dur>\d+(?:\.\d+)?)s\)$"
 )
@@ -58,13 +61,17 @@ def _sort_log_paths(paths: Sequence[Path]) -> list[Path]:
 
 
 def discover_log_files(paths: Sequence[Path] | None = None) -> list[Path]:
-    """Return ordered log file paths to inspect (oldest rotated backup first)."""
+    """Return ordered, deduplicated log file paths (oldest rotated backup first)."""
     if paths:
         resolved: list[Path] = []
+        seen: set[Path] = set()
         for path in paths:
-            if not path.exists():
+            if not path.is_file():
                 raise FileNotFoundError(f"Log file not found: {path}")
-            resolved.append(path)
+            canon = path.resolve()
+            if canon not in seen:
+                seen.add(canon)
+                resolved.append(path)
         return _sort_log_paths(resolved)
 
     parent = DEFAULT_LOG_PATH.parent
@@ -91,9 +98,37 @@ def discover_log_files(paths: Sequence[Path] | None = None) -> list[Path]:
     return _sort_log_paths(found)
 
 
-def parse_since(value: str) -> datetime:
-    """Parse an ISO date or datetime string (YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS])."""
-    return datetime.fromisoformat(value.strip())
+def _normalize_since(since: datetime | None, tz: ZoneInfo | None = None) -> datetime | None:
+    if since is None:
+        return None
+    if since.tzinfo is not None:
+        target_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
+        return since.astimezone(target_tz).replace(tzinfo=None)
+    return since
+
+
+def parse_since(value: str, tz_name: str | None = None) -> datetime:
+    """Parse an ISO date or datetime string, normalizing aware values to naive."""
+    dt = datetime.fromisoformat(value.strip())
+    tz = ZoneInfo(tz_name) if tz_name else None
+    normalized = _normalize_since(dt, tz)
+    assert normalized is not None
+    return normalized
+
+
+def _ref_now(now: datetime | None = None, tz_name: str | None = None) -> datetime:
+    if tz_name:
+        tz = ZoneInfo(tz_name)
+        if now is None:
+            return datetime.now(tz).replace(tzinfo=None)
+        if now.tzinfo is not None:
+            return now.astimezone(tz).replace(tzinfo=None)
+        return now
+    if now is None:
+        return datetime.now()
+    if now.tzinfo is not None:
+        return now.astimezone().replace(tzinfo=None)
+    return now
 
 
 def _sorted_counts(counter: Counter[str]) -> dict[str, int]:
@@ -112,10 +147,21 @@ def build_last_24h_buckets(
     return buckets
 
 
-def project_current_hour(count: int, now: datetime) -> int | None:
+def project_current_hour(
+    count: int, now: datetime, since: datetime | None = None
+) -> int | None:
     """Extrapolate the ongoing hour's call count to a full 60 minutes."""
-    elapsed = now.minute * 60 + now.second
-    if count <= 0 or elapsed < MIN_PROJECTION_SECONDS:
+    if count <= 0:
+        return None
+    hour_start = now.replace(minute=0, second=0, microsecond=0)
+    eff_start = hour_start
+    if since is not None:
+        if since > now:
+            return None
+        if since > hour_start:
+            eff_start = since
+    elapsed = (now - eff_start).total_seconds()
+    if elapsed < MIN_PROJECTION_SECONDS:
         return None
     return round(count * 3600.0 / elapsed)
 
@@ -127,15 +173,35 @@ def format_last_24h_histogram(
 ) -> list[str]:
     """Render a pure-ASCII horizontal hourly histogram for the last 24 hours."""
     total_24h = sum(count for _, count in buckets)
-    show_proj = (
+    want_proj = (
         bool(buckets)
         and projected_last is not None
         and projected_last > buckets[-1][1]
     )
     max_candidates = [count for _, count in buckets]
-    if show_proj and projected_last is not None:
+    if want_proj and projected_last is not None:
         max_candidates.append(projected_last)
     max_val = max(max_candidates, default=0)
+
+    ext_len = 0
+    obs_lengths: list[int] = []
+    for count in (c for _, c in buckets):
+        if count == 0:
+            obs_lengths.append(0)
+        elif max_val <= max_width:
+            obs_lengths.append(count)
+        else:
+            obs_lengths.append(max(1, round((count / max_val) * max_width)))
+
+    show_proj = False
+    if want_proj and projected_last is not None and obs_lengths:
+        last_obs = obs_lengths[-1]
+        if max_val <= max_width:
+            proj_total_len = projected_last
+        else:
+            proj_total_len = max(last_obs, round((projected_last / max_val) * max_width))
+        ext_len = max(0, proj_total_len - last_obs)
+        show_proj = ext_len > 0
 
     unit = "call" if total_24h == 1 else "calls"
     header = f"Last 24h (hourly, {total_24h} {unit}"
@@ -150,19 +216,8 @@ def format_last_24h_histogram(
     last_idx = len(buckets) - 1
     for idx, (hour_key, count) in enumerate(buckets):
         label = hour_key[5:]
-        if count == 0:
-            obs_len = 0
-        elif max_val <= max_width:
-            obs_len = count
-        else:
-            obs_len = max(1, round((count / max_val) * max_width))
-
+        obs_len = obs_lengths[idx]
         if show_proj and projected_last is not None and idx == last_idx:
-            if max_val <= max_width:
-                proj_total_len = projected_last
-            else:
-                proj_total_len = max(obs_len, round((projected_last / max_val) * max_width))
-            ext_len = max(0, proj_total_len - obs_len)
             bar = "#" * obs_len + ":" * ext_len + f" (~{projected_last})"
         else:
             bar = "#" * obs_len
@@ -174,8 +229,13 @@ def parse_logs(
     paths: Sequence[Path],
     since: datetime | None = None,
     now: datetime | None = None,
+    tz_name: str | None = None,
 ) -> dict:
     """Parse one or more helpline log files and return aggregated statistics."""
+    tz = ZoneInfo(tz_name) if tz_name else None
+    since_naive = _normalize_since(since, tz)
+    ref_now = _ref_now(now=now, tz_name=tz_name)
+
     total_calls = 0
     busy_calls = 0
     held_calls = 0
@@ -191,11 +251,12 @@ def parse_logs(
     by_hour: Counter[str] = Counter()
 
     pending_call: dict | None = None
+    tracked_held_seqs: set[int] = set()
 
     def _finalize_pending() -> None:
         nonlocal pending_call, completed_calls
         if pending_call is not None:
-            if pending_call["timer_finished"]:
+            if pending_call["included"] and pending_call["timer_finished"]:
                 completed_calls += 1
             pending_call = None
 
@@ -208,9 +269,11 @@ def parse_logs(
                     continue
 
                 ts_str = match.group("ts")
-                ts = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-                if since is not None and ts < since:
+                try:
+                    ts = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                except ValueError:
                     continue
+                in_window = since_naive is None or ts >= since_naive
 
                 msg = match.group("msg")
 
@@ -218,6 +281,7 @@ def parse_logs(
                     "Received signal "
                 ):
                     _finalize_pending()
+                    tracked_held_seqs.clear()
                     continue
 
                 m_call = TWO_PATH_CALL_RE.match(msg)
@@ -239,57 +303,68 @@ def parse_logs(
                         seq = None
 
                 if seq is not None:
-                    total_calls += 1
-                    by_path[call_path] += 1
-                    by_clip[clip] += 1
-                    by_day[ts_str[:10]] += 1
-                    by_hour[f"{ts_str[:13]}:00"] += 1
-                    if first_call is None or ts_str < first_call:
-                        first_call = ts_str
-                    if last_call is None or ts_str > last_call:
-                        last_call = ts_str
+                    if in_window:
+                        total_calls += 1
+                        by_path[call_path] += 1
+                        by_clip[clip] += 1
+                        by_day[ts_str[:10]] += 1
+                        by_hour[f"{ts_str[:13]}:00"] += 1
+                        if first_call is None or ts_str < first_call:
+                            first_call = ts_str
+                        if last_call is None or ts_str > last_call:
+                            last_call = ts_str
                     pending_call = {
                         "seq": seq,
                         "expected_dur": expected_dur,
                         "timer_finished": False,
+                        "included": in_window,
                     }
                     continue
 
                 if BUSY_RE.match(msg):
-                    busy_calls += 1
+                    if in_window:
+                        busy_calls += 1
                     continue
 
                 m_hold = HOLD_RE.match(msg)
                 if m_hold:
-                    total_calls += 1
-                    held_calls += 1
-                    by_day[ts_str[:10]] += 1
-                    by_hour[f"{ts_str[:13]}:00"] += 1
-                    if first_call is None or ts_str < first_call:
-                        first_call = ts_str
-                    if last_call is None or ts_str > last_call:
-                        last_call = ts_str
+                    seq = int(m_hold.group("seq"))
+                    if in_window:
+                        total_calls += 1
+                        held_calls += 1
+                        by_day[ts_str[:10]] += 1
+                        by_hour[f"{ts_str[:13]}:00"] += 1
+                        if first_call is None or ts_str < first_call:
+                            first_call = ts_str
+                        if last_call is None or ts_str > last_call:
+                            last_call = ts_str
+                        tracked_held_seqs.add(seq)
                     continue
 
                 m_promoted = PROMOTED_RE.match(msg)
                 if m_promoted:
                     _finalize_pending()
                     seq = int(m_promoted.group("seq"))
-                    call_path = m_promoted.group("path")
-                    clip = m_promoted.group("clip")
-                    expected_dur = float(m_promoted.group("dur"))
-                    by_path[call_path] += 1
-                    by_clip[clip] += 1
+                    included = seq in tracked_held_seqs
+                    tracked_held_seqs.discard(seq)
+                    if included:
+                        by_path[m_promoted.group("path")] += 1
+                        by_clip[m_promoted.group("clip")] += 1
                     pending_call = {
                         "seq": seq,
-                        "expected_dur": expected_dur,
+                        "expected_dur": float(m_promoted.group("dur")),
                         "timer_finished": False,
+                        "included": included,
                     }
                     continue
 
-                if HOLD_LEFT_RE.match(msg):
-                    hold_abandoned += 1
-                    early_hangups += 1
+                m_hold_left = HOLD_LEFT_RE.match(msg)
+                if m_hold_left:
+                    seq = int(m_hold_left.group("seq"))
+                    if seq in tracked_held_seqs:
+                        tracked_held_seqs.discard(seq)
+                        hold_abandoned += 1
+                        early_hangups += 1
                     continue
 
                 m_timer = TIMER_FINISHED_RE.match(msg)
@@ -303,17 +378,18 @@ def parse_logs(
                 m_end = CALL_ENDED_RE.match(msg)
                 if m_end:
                     elapsed = float(m_end.group("elapsed"))
-                    listen_durations.append(elapsed)
                     if pending_call is not None and pending_call["seq"] == int(
                         m_end.group("seq")
                     ):
-                        if (
-                            pending_call["timer_finished"]
-                            or elapsed >= pending_call["expected_dur"] - 1.0
-                        ):
-                            completed_calls += 1
-                        else:
-                            early_hangups += 1
+                        if pending_call["included"]:
+                            listen_durations.append(elapsed)
+                            if (
+                                pending_call["timer_finished"]
+                                or elapsed >= pending_call["expected_dur"] - 1.0
+                            ):
+                                completed_calls += 1
+                            else:
+                                early_hangups += 1
                         pending_call = None
 
     _finalize_pending()
@@ -324,9 +400,10 @@ def parse_logs(
         else None
     )
 
-    ref_now = now or datetime.now()
     last_24h_buckets = build_last_24h_buckets(dict(by_hour), now=ref_now)
-    projected_current = project_current_hour(last_24h_buckets[-1][1], ref_now)
+    projected_current = project_current_hour(
+        last_24h_buckets[-1][1], ref_now, since=since_naive
+    )
 
     return {
         "files_read": [str(p) for p in paths],
@@ -356,10 +433,10 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
     if total == 0:
         lines = ["No calls found in the inspected log(s)."]
         if busy:
-            lines.append(f"Busy calls ignored: {busy}")
+            lines.append(f"Busy calls: {busy}")
         return "\n".join(lines)
 
-    total_detail = f"busy ignored: {busy}"
+    total_detail = f"busy: {busy}"
     held = stats.get("held_calls", 0)
     hold_left = stats.get("hold_abandoned", 0)
     if held:
@@ -368,8 +445,8 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
         total_detail += f", left hold: {hold_left}"
 
     lines = [
-        "40C3 Complaint Helpline Stats",
-        "=============================",
+        "Complaint Helpline Stats",
+        "========================",
         f"Period:          {stats['first_call']} -> {stats['last_call']}",
         f"Total calls:     {total} ({total_detail})",
         f"Completed:       {stats['completed_calls']} | Early hangups: {stats['early_hangups']}",
@@ -410,7 +487,7 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Summarize call statistics from 40C3 Complaint Helpline logs."
+        description="Summarize call statistics from EventPhone Complaint Helpline logs."
     )
     parser.add_argument(
         "paths",
@@ -420,9 +497,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--since",
-        type=parse_since,
+        type=str,
         default=None,
-        help="Only include entries on or after this ISO date/datetime (e.g. '2026-12-28 19:30').",
+        help="Only include calls starting on or after this ISO date/datetime (e.g. '2026-12-28 19:30').",
+    )
+    parser.add_argument(
+        "--tz",
+        default=None,
+        help="IANA timezone matching the log timestamps (e.g. 'UTC' when reading Pi logs on another host).",
     )
     parser.add_argument(
         "--json",
@@ -438,12 +520,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.tz:
+            ZoneInfo(args.tz)
+        since_dt = parse_since(args.since, tz_name=args.tz) if args.since else None
         log_files = discover_log_files(args.paths)
-    except FileNotFoundError as exc:
+    except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    stats = parse_logs(log_files, since=args.since)
+    stats = parse_logs(log_files, since=since_dt, tz_name=args.tz)
     if args.as_json:
         print(json.dumps(stats, indent=2))
     else:

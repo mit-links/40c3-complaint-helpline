@@ -8,7 +8,9 @@ Python standard library.
 from __future__ import annotations
 
 import math
+import os
 import struct
+import tempfile
 import wave
 from pathlib import Path
 
@@ -143,11 +145,26 @@ def write_wav(path: Path, samples: list[float]) -> None:
     for s in samples:
         clamped = max(-1.0, min(1.0, s))
         pcm.extend(struct.pack("<h", int(round(clamped * 32767.0))))
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(bytes(pcm))
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            with wave.open(fh, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(bytes(pcm))
+        os.chmod(tmp_path, 0o644)
+        os.replace(str(tmp_path), str(path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None and (tmp_path.exists() or tmp_path.is_symlink()):
+            tmp_path.unlink()
 
 
 def main() -> int:
