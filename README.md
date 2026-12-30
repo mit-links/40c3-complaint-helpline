@@ -11,8 +11,8 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 
 **Concurrent callers — optional 3-tier system** (via `--hold-extension` and `--max-hold-queue`):
 1. **Tier 1 (primary extension):** If idle, the Pi answers immediately and plays the normal helpline.
-2. **Tier 2 (escalation call group):** If busy, EventPhone forwards to your escalation call group (in GURU3, enable **Activate call waiting** and use **Forward mode: Active** with e.g. `2 s` delay — or **Forward on busy** if using a separate Tier-3 hold extension).
-3. **Tier 3 (optional 2nd hold extension on the Pi):** Add a second SIP account to `/etc/complaint-helpline/accounts` (with **Call Waiting ON** and **No forward**), invite it into the escalation call group with a ring delay (e.g. `5 s`), and pass `--hold-extension <ext>` via a local systemd drop-in (`/etc/systemd/system/complaint-helpline.service.d/hold-extension.conf`). When the primary call is still active, callers landing on the hold extension hear `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat (up to `--max-hold-queue`, default `3`), then switch automatically into the normal helpline once the active call ends. If the line is already idle when Tier 3 answers, it plays the normal helpline immediately. Overflow beyond the queue limit is rejected with `486 Rejected`.
+2. **Tier 2 (escalation call group):** If busy, EventPhone forwards to your escalation call group. For the 3-tier setup, set **`Forward on busy` → `<callgroup>`** on the primary extension for immediate (`0 s`) escalation while busy (note: GURU3's `Forward on busy` suppresses call waiting on the primary extension, which is why Tier 3 uses a separate hold extension). Alternatively, use **Forward mode: `Active`** (e.g. `2 s` delay) with **Activate call waiting** ON if you want call waiting on the primary extension.
+3. **Tier 3 (optional 2nd hold extension on the Pi):** Add a second SIP account to `/etc/complaint-helpline/accounts` (with **Call Waiting ON** and **No forward**), invite it into the escalation call group with a ring delay (e.g. `5 s`), and pass `--hold-extension <ext>` via a local systemd drop-in (`/etc/systemd/system/complaint-helpline.service.d/hold-extension.conf`). When the primary call is still active, callers landing on the hold extension hear `hold-prompt.wav` + 10 s of `hold-music.wav` on repeat (up to `--max-hold-queue`, default `3`), then switch automatically into the normal helpline once the active call ends. If the line is already idle when Tier 3 answers, it plays the normal helpline immediately. Overflow beyond the queue limit is rejected with `486 Rejected`. See Step 8 below for complete setup commands.
 
 ## Logs & Stats
 
@@ -64,7 +64,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
 ## Privacy & Security Notes
 
 - `complaint-helpline.service` only logs sequential call numbers, timestamps, chosen paths, clip names, durations, and sanitized registration status. No audio is recorded, no caller numbers/URIs/Call-IDs are logged, and `--verbose` redacts `ctrl_tcp` response bodies.
-- `baresip-helpline.service` suppresses stdout (`StandardOutput=null`); stderr warnings still go to `journald` (which may persist across reboots if `/var/log/journal` exists).
+- `baresip-helpline.service` suppresses stdout (`StandardOutput=null`); stderr emits periodic bitrate-meter output (verified free of caller URIs in normal operation, though `/var/log/journal` persists stderr across reboots if enabled).
 - `complaint-helpline.service` has no access to `/etc/complaint-helpline` (`InaccessiblePaths=`) and is restricted to localhost IPv4 only (`IPAddressDeny=any`, `IPAddressAllow=localhost`).
 - `baresip`'s `ctrl_tcp` socket (`127.0.0.1:4444`) is unauthenticated; this setup assumes a **single-owner Pi**. On a multi-user host, block non-`helpline` loopback access to port `4444` with `nftables` (e.g. `oifname "lo" tcp dport 4444 meta skuid != "helpline" reject` and the matching `sport 4444` rule).
 
@@ -84,6 +84,7 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
      ```
 
 2. **Install packages:**
+   *(Only install `ffmpeg` if you plan to run `scripts/convert_audio.sh` directly on the Pi.)*
    ```bash
    sudo apt update && sudo apt install -y git baresip ffmpeg
    ```
@@ -136,6 +137,34 @@ To replace or add clips (16-bit 8 kHz mono PCM WAV with 0.3 s lead / 0.5 s tail 
    ```bash
    systemd-analyze security baresip-helpline.service complaint-helpline.service
    ```
+
+8. **Optional — 3-tier escalation & hold queue:**
+   Keep private hold extensions and call group details out of git.
+   1. In [GURU3](https://guru3.eventphone.de/), create an escalation **Call Group** containing your human phones with `Delay [s]` set to `0`.
+   2. On the primary helpline extension, set **Forward mode: `Forward on busy`** and **To extension** to your call group number.
+   3. Create a second SIP extension for Tier-3 hold:
+      - Uncheck **Show in public phonebook**
+      - Enable **Activate call waiting**
+      - Keep **Forward mode: `No forward`**
+      - Generate a high-entropy SIP password (**My Extensions → key icon**)
+      - Invite this hold extension into the escalation call group with a ring delay (e.g. `5 s`).
+   4. Append the second SIP account line to `/etc/complaint-helpline/accounts` (uncommenting the Tier-3 template from `config/accounts.example`):
+      ```bash
+      sudo nano -w /etc/complaint-helpline/accounts
+      ```
+   5. Create a local systemd drop-in so the hold extension stays out of git (replace `<HOLD_EXTENSION>` with your private hold extension):
+      ```bash
+      sudo install -d -m 0755 /etc/systemd/system/complaint-helpline.service.d
+      sudo tee /etc/systemd/system/complaint-helpline.service.d/hold-extension.conf >/dev/null <<'EOF'
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/python3 /opt/40c3-complaint-helpline/helpline.py --audio-dir /opt/40c3-complaint-helpline/audio --output-wav /run/complaint-helpline/current.wav --log-file /var/log/complaint-helpline/helpline.log --pause-seconds 5.0 --max-hold-queue 3 --hold-extension <HOLD_EXTENSION>
+      EOF
+      sudo chmod 0644 /etc/systemd/system/complaint-helpline.service.d/hold-extension.conf
+      sudo systemctl daemon-reload
+      sudo systemctl restart baresip-helpline.service complaint-helpline.service
+      ```
+   6. Confirm two `Registration event: REGISTER_OK (200 OK)` entries appear in `/var/log/complaint-helpline/helpline.log`, then test with two concurrent calls (the second caller should hit the escalation phones first, then hear hold music after the configured delay and transition into the normal helpline once the first call finishes).
 
 ## Repo Layout & Tests
 
