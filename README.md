@@ -17,7 +17,7 @@ Every incoming call plays a 5-second intro jingle (`audio/jingle.wav`) and `"Wel
 
 Logs are written to `/var/log/complaint-helpline/helpline.log` (readable without `sudo`, rotated at 5 MB × 3 backups: `.1`..`.3`). Ephemeral playback WAVs live in `tmpfs` (`/run/complaint-helpline/`) to avoid SD-card wear and are read-only to `baresip`.
 
-`scripts/stats.py` prints total/busy/held counts, path and clip breakdowns, daily totals, and a 24-hour ASCII hourly histogram with an extrapolated ongoing-hour projection (`:` / `(~N)`).
+`scripts/stats.py` prints total/busy/held counts, path and clip breakdowns, daily totals, and a 24-hour ASCII hourly histogram with an extrapolated ongoing-hour projection (`:` / `(~N)`). Timestamps are converted from the host's local timezone and displayed in `Europe/Berlin` by default (override with `--tz`).
 
 ```bash
 # Follow live logs (across rotations):
@@ -28,9 +28,9 @@ python3 /opt/40c3-complaint-helpline/scripts/stats.py
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --since "2026-12-28 19:40"
 python3 /opt/40c3-complaint-helpline/scripts/stats.py --json
 
-# Download logs to another machine (pass --tz UTC if the Pi logs in UTC and your laptop does not):
+# Download logs to another machine (pass --log-tz UTC if the Pi logs in UTC and your laptop does not):
 scp -6 '<user>@[<pi-ipv6>]:/var/log/complaint-helpline/helpline.log*' .
-python3 /opt/40c3-complaint-helpline/scripts/stats.py --tz UTC helpline.log*
+python3 /opt/40c3-complaint-helpline/scripts/stats.py --log-tz UTC helpline.log*
 
 # Service status and journal logs:
 sudo systemctl status baresip-helpline.service complaint-helpline.service

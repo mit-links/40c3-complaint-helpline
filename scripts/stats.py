@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -19,6 +19,7 @@ from typing import Sequence
 from zoneinfo import ZoneInfo
 
 DEFAULT_LOG_PATH = Path("/var/log/complaint-helpline/helpline.log")
+DEFAULT_DISPLAY_TZ = "Europe/Berlin"
 HISTOGRAM_MAX_WIDTH = 32
 MIN_PROJECTION_SECONDS = 300
 
@@ -98,37 +99,31 @@ def discover_log_files(paths: Sequence[Path] | None = None) -> list[Path]:
     return _sort_log_paths(found)
 
 
-def _normalize_since(since: datetime | None, tz: ZoneInfo | None = None) -> datetime | None:
-    if since is None:
-        return None
-    if since.tzinfo is not None:
-        target_tz = tz if tz is not None else datetime.now().astimezone().tzinfo
-        return since.astimezone(target_tz).replace(tzinfo=None)
-    return since
+def _resolve_tz(name: str | None = None):
+    if name:
+        return ZoneInfo(name)
+    return datetime.now().astimezone().tzinfo
+
+
+def _normalize_dt(dt: datetime, tz) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
 
 
 def parse_since(value: str, tz_name: str | None = None) -> datetime:
-    """Parse an ISO date or datetime string, normalizing aware values to naive."""
+    """Parse an ISO date or datetime string.
+
+    When tz_name is provided, returns a timezone-aware datetime in ZoneInfo(tz_name)
+    (attaching tz_name if naive, or converting if an offset is present).
+    When tz_name is None, normalizes aware values to host local naive datetime.
+    """
     dt = datetime.fromisoformat(value.strip())
-    tz = ZoneInfo(tz_name) if tz_name else None
-    normalized = _normalize_since(dt, tz)
-    assert normalized is not None
-    return normalized
-
-
-def _ref_now(now: datetime | None = None, tz_name: str | None = None) -> datetime:
     if tz_name:
-        tz = ZoneInfo(tz_name)
-        if now is None:
-            return datetime.now(tz).replace(tzinfo=None)
-        if now.tzinfo is not None:
-            return now.astimezone(tz).replace(tzinfo=None)
-        return now
-    if now is None:
-        return datetime.now()
-    if now.tzinfo is not None:
-        return now.astimezone().replace(tzinfo=None)
-    return now
+        return _normalize_dt(dt, ZoneInfo(tz_name))
+    if dt.tzinfo is not None:
+        return dt.astimezone(datetime.now().astimezone().tzinfo).replace(tzinfo=None)
+    return dt
 
 
 def _sorted_counts(counter: Counter[str]) -> dict[str, int]:
@@ -141,9 +136,19 @@ def build_last_24h_buckets(
     """Return 24 chronological (YYYY-MM-DD HH:00, count) buckets ending at now."""
     end_hour = (now or datetime.now()).replace(minute=0, second=0, microsecond=0)
     buckets: list[tuple[str, int]] = []
-    for offset in range(23, -1, -1):
-        hour_key = (end_hour - timedelta(hours=offset)).strftime("%Y-%m-%d %H:00")
-        buckets.append((hour_key, by_hour.get(hour_key, 0)))
+    if end_hour.tzinfo is not None:
+        end_utc = end_hour.astimezone(timezone.utc)
+        for offset in range(23, -1, -1):
+            hour_key = (
+                (end_utc - timedelta(hours=offset))
+                .astimezone(end_hour.tzinfo)
+                .strftime("%Y-%m-%d %H:00")
+            )
+            buckets.append((hour_key, by_hour.get(hour_key, 0)))
+    else:
+        for offset in range(23, -1, -1):
+            hour_key = (end_hour - timedelta(hours=offset)).strftime("%Y-%m-%d %H:00")
+            buckets.append((hour_key, by_hour.get(hour_key, 0)))
     return buckets
 
 
@@ -156,10 +161,14 @@ def project_current_hour(
     hour_start = now.replace(minute=0, second=0, microsecond=0)
     eff_start = hour_start
     if since is not None:
-        if since > now:
+        if now.tzinfo is not None:
+            since_cmp = _normalize_dt(since, now.tzinfo)
+        else:
+            since_cmp = since.replace(tzinfo=None) if since.tzinfo is not None else since
+        if since_cmp > now:
             return None
-        if since > hour_start:
-            eff_start = since
+        if since_cmp > hour_start:
+            eff_start = since_cmp
     elapsed = (now - eff_start).total_seconds()
     if elapsed < MIN_PROJECTION_SECONDS:
         return None
@@ -170,6 +179,7 @@ def format_last_24h_histogram(
     buckets: Sequence[tuple[str, int]],
     max_width: int = HISTOGRAM_MAX_WIDTH,
     projected_last: int | None = None,
+    tz_abbr: str | None = None,
 ) -> list[str]:
     """Render a pure-ASCII horizontal hourly histogram for the last 24 hours."""
     total_24h = sum(count for _, count in buckets)
@@ -204,7 +214,8 @@ def format_last_24h_histogram(
         show_proj = ext_len > 0
 
     unit = "call" if total_24h == 1 else "calls"
-    header = f"Last 24h (hourly, {total_24h} {unit}"
+    tz_part = f", {tz_abbr}" if tz_abbr else ""
+    header = f"Last 24h (hourly{tz_part}, {total_24h} {unit}"
     if show_proj:
         header += "; : = projected"
     header += ")"
@@ -230,11 +241,13 @@ def parse_logs(
     since: datetime | None = None,
     now: datetime | None = None,
     tz_name: str | None = None,
+    log_tz_name: str | None = None,
 ) -> dict:
     """Parse one or more helpline log files and return aggregated statistics."""
-    tz = ZoneInfo(tz_name) if tz_name else None
-    since_naive = _normalize_since(since, tz)
-    ref_now = _ref_now(now=now, tz_name=tz_name)
+    src_tz = _resolve_tz(log_tz_name)
+    dst_tz = ZoneInfo(tz_name) if tz_name else src_tz
+    ref_now = _normalize_dt(now, dst_tz) if now is not None else datetime.now(dst_tz)
+    since_dt = _normalize_dt(since, dst_tz) if since is not None else None
 
     total_calls = 0
     busy_calls = 0
@@ -270,10 +283,14 @@ def parse_logs(
 
                 ts_str = match.group("ts")
                 try:
-                    ts = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                    ts_src = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=src_tz
+                    )
                 except ValueError:
                     continue
-                in_window = since_naive is None or ts >= since_naive
+                ts_dst = ts_src.astimezone(dst_tz)
+                dst_str = ts_dst.strftime("%Y-%m-%d %H:%M:%S")
+                in_window = since_dt is None or ts_dst >= since_dt
 
                 msg = match.group("msg")
 
@@ -307,12 +324,12 @@ def parse_logs(
                         total_calls += 1
                         by_path[call_path] += 1
                         by_clip[clip] += 1
-                        by_day[ts_str[:10]] += 1
-                        by_hour[f"{ts_str[:13]}:00"] += 1
-                        if first_call is None or ts_str < first_call:
-                            first_call = ts_str
-                        if last_call is None or ts_str > last_call:
-                            last_call = ts_str
+                        by_day[dst_str[:10]] += 1
+                        by_hour[f"{dst_str[:13]}:00"] += 1
+                        if first_call is None or dst_str < first_call:
+                            first_call = dst_str
+                        if last_call is None or dst_str > last_call:
+                            last_call = dst_str
                     pending_call = {
                         "seq": seq,
                         "expected_dur": expected_dur,
@@ -332,12 +349,12 @@ def parse_logs(
                     if in_window:
                         total_calls += 1
                         held_calls += 1
-                        by_day[ts_str[:10]] += 1
-                        by_hour[f"{ts_str[:13]}:00"] += 1
-                        if first_call is None or ts_str < first_call:
-                            first_call = ts_str
-                        if last_call is None or ts_str > last_call:
-                            last_call = ts_str
+                        by_day[dst_str[:10]] += 1
+                        by_hour[f"{dst_str[:13]}:00"] += 1
+                        if first_call is None or dst_str < first_call:
+                            first_call = dst_str
+                        if last_call is None or dst_str > last_call:
+                            last_call = dst_str
                         tracked_held_seqs.add(seq)
                     continue
 
@@ -402,11 +419,15 @@ def parse_logs(
 
     last_24h_buckets = build_last_24h_buckets(dict(by_hour), now=ref_now)
     projected_current = project_current_hour(
-        last_24h_buckets[-1][1], ref_now, since=since_naive
+        last_24h_buckets[-1][1], ref_now, since=since_dt
     )
+    tz_label = tz_name or (ref_now.tzname() or "local")
+    tz_abbr = ref_now.tzname() or tz_label
 
     return {
         "files_read": [str(p) for p in paths],
+        "timezone": tz_label,
+        "tz_abbr": tz_abbr,
         "total_calls": total_calls,
         "busy_calls": busy_calls,
         "held_calls": held_calls,
@@ -444,10 +465,20 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
     if hold_left:
         total_detail += f", left hold: {hold_left}"
 
+    tz_label = stats.get("timezone")
+    tz_abbr = stats.get("tz_abbr")
+    if tz_label and tz_abbr and tz_label != tz_abbr:
+        title = f"Complaint Helpline Stats ({tz_label} / {tz_abbr})"
+    elif tz_label:
+        title = f"Complaint Helpline Stats ({tz_label})"
+    else:
+        title = "Complaint Helpline Stats"
+    period_suffix = f" ({tz_abbr})" if tz_abbr else ""
+
     lines = [
-        "Complaint Helpline Stats",
-        "========================",
-        f"Period:          {stats['first_call']} -> {stats['last_call']}",
+        title,
+        "=" * len(title),
+        f"Period:          {stats['first_call']} -> {stats['last_call']}{period_suffix}",
         f"Total calls:     {total} ({total_detail})",
         f"Completed:       {stats['completed_calls']} | Early hangups: {stats['early_hangups']}",
     ]
@@ -480,7 +511,11 @@ def format_stats(stats: dict, now: datetime | None = None) -> str:
         ref_now = now or datetime.now()
         buckets = build_last_24h_buckets(stats["by_hour"], now=ref_now)
         projected = project_current_hour(buckets[-1][1], ref_now)
-    lines.extend(format_last_24h_histogram(buckets, projected_last=projected))
+    lines.extend(
+        format_last_24h_histogram(
+            buckets, projected_last=projected, tz_abbr=tz_abbr
+        )
+    )
 
     return "\n".join(lines)
 
@@ -503,8 +538,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tz",
+        default=DEFAULT_DISPLAY_TZ,
+        help=f"IANA display timezone for stats, histogram, and --since (default: {DEFAULT_DISPLAY_TZ}).",
+    )
+    parser.add_argument(
+        "--log-tz",
         default=None,
-        help="IANA timezone matching the log timestamps (e.g. 'UTC' when reading Pi logs on another host).",
+        help="IANA timezone of the log timestamps (default: host local timezone; pass 'UTC' when reading Pi logs on another host).",
     )
     parser.add_argument(
         "--json",
@@ -522,13 +562,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.tz:
             ZoneInfo(args.tz)
+        if args.log_tz:
+            ZoneInfo(args.log_tz)
         since_dt = parse_since(args.since, tz_name=args.tz) if args.since else None
         log_files = discover_log_files(args.paths)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    stats = parse_logs(log_files, since=since_dt, tz_name=args.tz)
+    stats = parse_logs(
+        log_files, since=since_dt, tz_name=args.tz, log_tz_name=args.log_tz
+    )
     if args.as_json:
         print(json.dumps(stats, indent=2))
     else:

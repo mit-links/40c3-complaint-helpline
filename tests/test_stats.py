@@ -1,5 +1,5 @@
 import contextlib
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 import json
 import sys
@@ -109,8 +109,10 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(result["early_hangups"], 1)
 
             aware = stats.parse_since("2026-12-28T19:40:30+01:00", tz_name="Europe/Berlin")
-            self.assertIsNone(aware.tzinfo)
-            result2 = stats.parse_logs([log], since=aware, tz_name="Europe/Berlin")
+            self.assertIsNotNone(aware.tzinfo)
+            result2 = stats.parse_logs(
+                [log], since=aware, tz_name="Europe/Berlin", log_tz_name="Europe/Berlin"
+            )
             self.assertEqual(result2["total_calls"], 2)
 
     def test_corrupt_timestamp_skipped(self) -> None:
@@ -147,6 +149,7 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(data["completed_calls"], 2)
             self.assertEqual(len(data["last_24h"]), 24)
             self.assertIn("current_hour_projected", data)
+            self.assertIn("timezone", data)
             self.assertIn("Last 24h (hourly,", text)
 
             empty_log = Path(tmp) / "empty.log"
@@ -209,7 +212,8 @@ class StatsTests(unittest.TestCase):
             now = datetime(2026, 12, 29, 12, 15, 0)
             result = stats.parse_logs([log], now=now)
             rendered = stats.format_stats(result, now=now)
-            self.assertIn("Last 24h (hourly, 4 calls):", rendered)
+            self.assertIn("Last 24h (hourly,", rendered)
+            self.assertIn("4 calls):", rendered)
             self.assertIn("  12-28 19:00    3 | ###", rendered)
             self.assertIn("  12-29 01:00    1 | #", rendered)
             self.assertNotIn("By hour:", rendered)
@@ -305,6 +309,61 @@ class StatsTests(unittest.TestCase):
             self.assertEqual(after["completed_calls"], 0)
             self.assertEqual(after["early_hangups"], 0)
             self.assertIsNone(after["avg_listen_seconds"])
+
+    def test_timezone_conversion_utc_to_berlin(self) -> None:
+        utc_log = """\
+2026-12-29 23:30:00,000 INFO complaint-helpline: Call #1 received -> playing path=reject clip=01-no-operator-available.wav (10.00s)
+2026-12-29 23:30:10,000 INFO complaint-helpline: Call #1 ended (clip=01-no-operator-available.wav elapsed=10.00s)
+2026-12-30 01:05:00,000 INFO complaint-helpline: Call #2 received -> playing path=voicemail clip=02-duly-noted.wav (20.00s)
+2026-12-30 01:05:20,000 INFO complaint-helpline: Call #2 ended (clip=02-duly-noted.wav elapsed=20.00s)
+2026-12-30 09:06:36,000 INFO complaint-helpline: Call #3 received -> playing path=reject clip=02-mailbox-full.wav (12.00s)
+2026-12-30 09:06:48,000 INFO complaint-helpline: Call #3 ended (clip=02-mailbox-full.wav elapsed=12.00s)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "helpline.log"
+            log.write_text(utc_log, encoding="utf-8")
+            now_utc = datetime(2026, 12, 30, 9, 30, 0, tzinfo=timezone.utc)  # 10:30 CET
+            result = stats.parse_logs(
+                [log], now=now_utc, tz_name="Europe/Berlin", log_tz_name="UTC"
+            )
+            self.assertEqual(result["timezone"], "Europe/Berlin")
+            self.assertEqual(result["tz_abbr"], "CET")
+            self.assertEqual(result["first_call"], "2026-12-30 00:30:00")
+            self.assertEqual(result["last_call"], "2026-12-30 10:06:36")
+            self.assertEqual(result["by_day"], {"2026-12-30": 3})
+            self.assertEqual(
+                result["by_hour"],
+                {
+                    "2026-12-30 00:00": 1,
+                    "2026-12-30 02:00": 1,
+                    "2026-12-30 10:00": 1,
+                },
+            )
+            self.assertEqual(result["last_24h"]["2026-12-30 10:00"], 1)
+            self.assertEqual(result["current_hour_projected"], 2)
+
+            rendered = stats.format_stats(result)
+            self.assertIn("Complaint Helpline Stats (Europe/Berlin / CET)", rendered)
+            self.assertIn(
+                "Period:          2026-12-30 00:30:00 -> 2026-12-30 10:06:36 (CET)",
+                rendered,
+            )
+            self.assertIn("Last 24h (hourly, CET, 3 calls; : = projected):", rendered)
+            self.assertIn("  12-30 00:00    1 | #", rendered)
+            self.assertIn("  12-30 02:00    1 | #", rendered)
+            self.assertIn("  12-30 10:00    1 | #: (~2)", rendered)
+
+            # --since is interpreted in Europe/Berlin when passed via parse_since
+            since_cet = stats.parse_since("2026-12-30 02:00", tz_name="Europe/Berlin")
+            filtered = stats.parse_logs(
+                [log],
+                since=since_cet,
+                now=now_utc,
+                tz_name="Europe/Berlin",
+                log_tz_name="UTC",
+            )
+            self.assertEqual(filtered["total_calls"], 2)
+            self.assertEqual(filtered["first_call"], "2026-12-30 02:05:00")
 
 
 if __name__ == "__main__":
